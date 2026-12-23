@@ -141,6 +141,40 @@ class SubscriptionTests(unittest.TestCase):
             ).fetchone()
         self.assertEqual(row[0], 0)
 
+    def test_horde_poll_network_error_keeps_submitted_job_and_paid_quota_pending(self):
+        import asyncio
+        from unittest.mock import AsyncMock, patch
+
+        uid = 812310
+        bot.subscription_set_plan(uid, "plus", 30)
+        self.assertTrue(bot.reserve_subscription_quota(uid, "image")[0])
+
+        class Response:
+            status_code = 200
+            def json(self):
+                return {"id": "poll-network-error"}
+
+        class Client:
+            async def __aenter__(self):
+                return self
+            async def __aexit__(self, *args):
+                return False
+            async def post(self, *args, **kwargs):
+                return Response()
+
+        with patch.object(bot.httpx, "AsyncClient", side_effect=lambda *a, **k: Client()), \
+             patch.object(bot, "horde_check_job", AsyncMock(side_effect=RuntimeError("temporary network error"))), \
+             patch.object(bot.time, "monotonic", side_effect=[100.0, 100.5]):
+            with self.assertRaises(bot.HordePendingError):
+                asyncio.run(bot.image_generate("test prompt", "model", user_id=uid, chat_id=uid))
+
+        with bot.db() as c:
+            job = c.execute("SELECT status,quota_plan,quota_day FROM horde_jobs WHERE job_id=?",
+                            ("poll-network-error",)).fetchone()
+        self.assertEqual(job["status"], "pending")
+        self.assertEqual(job["quota_plan"], "plus")
+        self.assertEqual(bot.subscription_usage(uid)[1], 1)
+
     def test_subscription_quota_release_uses_reservation_day(self):
         uid = 812308
         bot.subscription_set_plan(uid, "plus", 30)
