@@ -596,8 +596,19 @@ def init_db():
         horde_cols = {r[1] for r in c.execute("PRAGMA table_info(horde_jobs)").fetchall()}
         if "quota_plan" not in horde_cols:
             c.execute("ALTER TABLE horde_jobs ADD COLUMN quota_plan TEXT NOT NULL DEFAULT 'free'")
+            # Backfill legacy pending jobs from the subscription active when they were submitted.
+            c.execute(
+                "UPDATE horde_jobs SET quota_plan=COALESCE(("
+                "SELECT s.plan FROM subscriptions s WHERE s.user_id=horde_jobs.user_id "
+                "AND s.starts_at<=horde_jobs.created_at AND s.expires_at>horde_jobs.created_at"
+                "), 'free') WHERE status='pending'"
+            )
         if "quota_day" not in horde_cols:
             c.execute("ALTER TABLE horde_jobs ADD COLUMN quota_day TEXT NOT NULL DEFAULT ''")
+            c.execute(
+                "UPDATE horde_jobs SET quota_day=date(datetime(created_at,'+3 hours','+30 minutes')) "
+                "WHERE quota_day=''"
+            )
         # Preserve old payment/wallet history, but mark subscription invoices separately.
         cols = {r[1] for r in c.execute("PRAGMA table_info(payment_requests)").fetchall()}
         if 'plan' not in cols:
