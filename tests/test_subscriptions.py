@@ -96,5 +96,77 @@ class SubscriptionTests(unittest.TestCase):
         bot.subscription_set_plan(uid, "pro", 30)
         self.assertFalse(bot.subscription_model_allowed(uid, model, "text"))
 
+
+    def test_subscription_payment_rolls_back_invoice_when_activation_fails(self):
+        uid = 812306
+        now = datetime.now(timezone.utc).isoformat()
+        with bot.db() as c:
+            cur = c.execute(
+                "INSERT INTO payment_requests(user_id,tokens,amount_rial,status,reference,created_at,plan) "
+                "VALUES(?,0,100000,'awaiting_payment','',?,'plus')",
+                (uid, now),
+            )
+            req_id = cur.lastrowid
+            c.execute(
+                "CREATE TRIGGER reject_test_subscription BEFORE INSERT ON subscriptions "
+                f"WHEN NEW.user_id={uid} BEGIN SELECT RAISE(ABORT,'forced activation failure'); END"
+            )
+        with self.assertRaises(Exception):
+            bot.credit_gateway_payment(req_id, "ATOMIC-FAIL")
+        with bot.db() as c:
+            status = c.execute("SELECT status FROM payment_requests WHERE id=?", (req_id,)).fetchone()[0]
+            sub = c.execute("SELECT 1 FROM subscriptions WHERE user_id=?", (uid,)).fetchone()
+            c.execute("DROP TRIGGER reject_test_subscription")
+        self.assertEqual(status, "awaiting_payment")
+        self.assertIsNone(sub)
+
+    def test_horde_failure_refunds_paid_quota_once_on_original_day(self):
+        uid = 812307
+        bot.subscription_set_plan(uid, "plus", 30)
+        original_day = bot.tehran_day()
+        self.assertTrue(bot.reserve_subscription_quota(uid, "image")[0])
+        self.assertEqual(bot.subscription_usage(uid)[1], 1)
+        bot.save_horde_job("paid-fail-1", uid, uid, "model", "prompt")
+        with bot.db() as c:
+            job = c.execute("SELECT * FROM horde_jobs WHERE job_id=?", ("paid-fail-1",)).fetchone()
+        self.assertEqual(job["quota_plan"], "plus")
+        self.assertEqual(job["quota_day"], original_day)
+        self.assertTrue(bot.claim_horde_job("paid-fail-1"))
+        self.assertTrue(bot.fail_horde_job(job, "forced failure"))
+        self.assertFalse(bot.fail_horde_job(job, "duplicate failure"))
+        with bot.db() as c:
+            row = c.execute(
+                "SELECT image_count FROM subscription_daily_usage WHERE user_id=? AND day=?",
+                (uid, original_day),
+            ).fetchone()
+        self.assertEqual(row[0], 0)
+
+    def test_subscription_quota_release_uses_reservation_day(self):
+        uid = 812308
+        bot.subscription_set_plan(uid, "plus", 30)
+        old_day = "2026-01-02"
+        with bot.db() as c:
+            c.execute(
+                "INSERT OR REPLACE INTO subscription_daily_usage(user_id,day,text_count,image_count) VALUES(?,?,0,1)",
+                (uid, old_day),
+            )
+        bot.release_subscription_quota(uid, "image", old_day)
+        with bot.db() as c:
+            row = c.execute(
+                "SELECT image_count FROM subscription_daily_usage WHERE user_id=? AND day=?",
+                (uid, old_day),
+            ).fetchone()
+        self.assertEqual(row[0], 0)
+
+    def test_duplicate_horde_save_does_not_reset_finished_job(self):
+        uid = 812309
+        bot.save_horde_job("same-job", uid, uid, "model", "prompt")
+        self.assertTrue(bot.claim_horde_job("same-job"))
+        self.assertTrue(bot.finish_horde_job("same-job", "ok", "done"))
+        bot.save_horde_job("same-job", uid, uid, "model", "prompt-again")
+        with bot.db() as c:
+            status = c.execute("SELECT status FROM horde_jobs WHERE job_id=?", ("same-job",)).fetchone()[0]
+        self.assertEqual(status, "ok")
+
 if __name__ == "__main__":
     unittest.main()
