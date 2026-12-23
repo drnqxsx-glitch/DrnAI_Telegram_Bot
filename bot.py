@@ -266,28 +266,61 @@ def _zarinpal_endpoints():
         "https://payment.zarinpal.com/pg/StartPay/",
     )
 
+def _activate_subscription_in_transaction(c, user_id: int, plan: str, days=30, now=None):
+    """Apply a subscription change using the caller's existing DB transaction."""
+    if plan not in ("plus", "pro"):
+        raise ValueError("Invalid subscription plan")
+    now = now or datetime.now(timezone.utc)
+    row = c.execute("SELECT plan,expires_at FROM subscriptions WHERE user_id=?", (int(user_id),)).fetchone()
+    start = now
+    if row and row["plan"] == plan:
+        try:
+            old_exp = datetime.fromisoformat(str(row["expires_at"]).replace("Z", "+00:00"))
+            if old_exp > now:
+                start = old_exp
+        except Exception:
+            pass
+    expiry = start + timedelta(days=int(days))
+    c.execute(
+        "INSERT INTO subscriptions(user_id,plan,starts_at,expires_at,nsfw_enabled,updated_at) VALUES(?,?,?,?,1,?) "
+        "ON CONFLICT(user_id) DO UPDATE SET plan=excluded.plan,starts_at=excluded.starts_at,"
+        "expires_at=excluded.expires_at,updated_at=excluded.updated_at",
+        (int(user_id), plan, start.isoformat(), expiry.isoformat(), now.isoformat()),
+    )
+
+
 def credit_gateway_payment(req_id: int, ref_id: str) -> bool:
-    """Mark an invoice approved and credit the wallet, exactly once."""
-    now = datetime.now(timezone.utc).isoformat()
+    """Approve an invoice and apply its benefit atomically, exactly once."""
+    now_dt = datetime.now(timezone.utc)
+    now = now_dt.isoformat()
     with db() as c:
-        req = c.execute("SELECT user_id, tokens, COALESCE(plan,'') AS plan FROM payment_requests WHERE id=?", (req_id,)).fetchone()
-        cur = c.execute("UPDATE payment_requests SET status='approved', reference=?, reviewed_at=? WHERE id=? AND status!='approved'",
-                        (f"ZP:{ref_id}", now, req_id))
-        if not req or cur.rowcount != 1:
+        req = c.execute(
+            "SELECT user_id,tokens,COALESCE(plan,'') AS plan FROM payment_requests WHERE id=?",
+            (req_id,),
+        ).fetchone()
+        if not req:
+            return False
+        cur = c.execute(
+            "UPDATE payment_requests SET status='approved',reference=?,reviewed_at=? "
+            "WHERE id=? AND status!='approved'",
+            (f"ZP:{ref_id}", now, req_id),
+        )
+        if cur.rowcount != 1:
             return False
         uid = int(req["user_id"])
         if req["plan"] in ("plus", "pro"):
-            # Subscription activation is handled after the transaction below.
-            pass
+            _activate_subscription_in_transaction(c, uid, req["plan"], 30, now_dt)
         else:
             tenths = int(req["tokens"]) * 10
             c.execute("INSERT OR IGNORE INTO wallets(user_id) VALUES(?)", (uid,))
-            c.execute("UPDATE wallets SET balance_tenths=balance_tenths+?, purchased_tenths=purchased_tenths+? WHERE user_id=?",
-                      (tenths, tenths, uid))
-            c.execute("INSERT INTO wallet_transactions(user_id,delta_tenths,kind,description,created_at) VALUES(?,?,?,?,?)",
-                      (uid, tenths, "purchase", f"پرداخت خودکار #{req_id} (Ref:{ref_id})", now))
-    if req["plan"] in ("plus", "pro"):
-        subscription_set_plan(uid, req["plan"], 30)
+            c.execute(
+                "UPDATE wallets SET balance_tenths=balance_tenths+?,purchased_tenths=purchased_tenths+? WHERE user_id=?",
+                (tenths, tenths, uid),
+            )
+            c.execute(
+                "INSERT INTO wallet_transactions(user_id,delta_tenths,kind,description,created_at) VALUES(?,?,?,?,?)",
+                (uid, tenths, "purchase", f"پرداخت خودکار #{req_id} (Ref:{ref_id})", now),
+            )
     return True
 
 async def auto_verify_payments(app):
@@ -447,7 +480,8 @@ def init_db():
         )""")
         c.execute("""CREATE TABLE IF NOT EXISTS horde_jobs (
             job_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, chat_id INTEGER NOT NULL,
-            model TEXT, prompt TEXT, created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending'
+            model TEXT, prompt TEXT, created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+            quota_plan TEXT NOT NULL DEFAULT 'free', quota_day TEXT NOT NULL DEFAULT ''
         )""")
         c.execute("""CREATE TABLE IF NOT EXISTS quota_snapshots (
             provider TEXT PRIMARY KEY, remaining_requests TEXT, remaining_tokens TEXT,
@@ -559,6 +593,22 @@ def init_db():
             text_count INTEGER NOT NULL DEFAULT 0, image_count INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY(user_id, day)
         )""")
+        horde_cols = {r[1] for r in c.execute("PRAGMA table_info(horde_jobs)").fetchall()}
+        if "quota_plan" not in horde_cols:
+            c.execute("ALTER TABLE horde_jobs ADD COLUMN quota_plan TEXT NOT NULL DEFAULT 'free'")
+            # Backfill legacy pending jobs from the subscription active when they were submitted.
+            c.execute(
+                "UPDATE horde_jobs SET quota_plan=COALESCE(("
+                "SELECT s.plan FROM subscriptions s WHERE s.user_id=horde_jobs.user_id "
+                "AND s.starts_at<=horde_jobs.created_at AND s.expires_at>horde_jobs.created_at"
+                "), 'free') WHERE status='pending'"
+            )
+        if "quota_day" not in horde_cols:
+            c.execute("ALTER TABLE horde_jobs ADD COLUMN quota_day TEXT NOT NULL DEFAULT ''")
+            c.execute(
+                "UPDATE horde_jobs SET quota_day=date(datetime(created_at,'+3 hours','+30 minutes')) "
+                "WHERE quota_day=''"
+            )
         # Preserve old payment/wallet history, but mark subscription invoices separately.
         cols = {r[1] for r in c.execute("PRAGMA table_info(payment_requests)").fetchall()}
         if 'plan' not in cols:
@@ -1570,11 +1620,16 @@ def model_usage_summary(user_id):
             GROUP BY provider, model ORDER BY ok DESC, n DESC LIMIT 12""", (user_id,)).fetchall()
 
 def save_horde_job(job_id, user_id, chat_id, model, prompt):
+    """Persist the original quota owner/tier/day so delayed jobs settle correctly."""
+    quota_plan = current_subscription_plan(int(user_id))
+    quota_day = tehran_day()
     with db() as c:
-        c.execute("""INSERT OR REPLACE INTO horde_jobs
-            (job_id,user_id,chat_id,model,prompt,created_at,status)
-            VALUES(?,?,?,?,?,?, 'pending')""",
-            (job_id, user_id, chat_id, model or '', prompt[:500], datetime.now(timezone.utc).isoformat()))
+        # A duplicate save must never reset a claimed/completed job to pending.
+        c.execute("""INSERT OR IGNORE INTO horde_jobs
+            (job_id,user_id,chat_id,model,prompt,created_at,status,quota_plan,quota_day)
+            VALUES(?,?,?,?,?,?, 'pending',?,?)""",
+            (job_id, user_id, chat_id, model or '', prompt[:500],
+             datetime.now(timezone.utc).isoformat(), quota_plan, quota_day))
 
 def pending_horde_jobs(user_id):
     with db() as c:
@@ -1582,9 +1637,16 @@ def pending_horde_jobs(user_id):
 
 def finish_horde_job(job_id, status, detail=''):
     with db() as c:
-        c.execute("UPDATE horde_jobs SET status=? WHERE job_id=?", (status, job_id))
-        c.execute("UPDATE usage SET status=?, detail=? WHERE provider='horde' AND kind='image' AND detail=?",
-                  (status, (detail or f'job={job_id}')[:1000], f'job={job_id}'))
+        cur = c.execute(
+            "UPDATE horde_jobs SET status=? WHERE job_id=? AND status IN ('pending','delivering')",
+            (status, job_id),
+        )
+        if cur.rowcount:
+            c.execute(
+                "UPDATE usage SET status=?,detail=? WHERE provider='horde' AND kind='image' AND detail=?",
+                (status, (detail or f'job={job_id}')[:1000], f'job={job_id}'),
+            )
+        return cur.rowcount == 1
 
 def save_quota_snapshot(provider, remaining_requests, remaining_tokens):
     with db() as c:
@@ -2185,15 +2247,26 @@ async def image_generate(prompt: str, model: str = "", user_id=None, chat_id=Non
         if user_id is not None and chat_id is not None:
             save_horde_job(job_id, user_id, chat_id, model, prompt)
         deadline = time.monotonic() + HORDE_TIMEOUT_SECONDS
-        while time.monotonic() < deadline:
-            await asyncio.sleep(max(2, HORDE_POLL_SECONDS))
-            state = await horde_check_job(job_id)
-            if state["state"] == "faulted":
-                detail = state.get("detail", "علت نامشخص")
-                finish_horde_job(job_id, "error", detail)
-                raise HordeFailedError(job_id, "درخواست تولید تصویر ناموفق شد.\nعلت: " + detail)
-            if state["state"] == "done":
-                return state["image"], job_id
+        try:
+            while time.monotonic() < deadline:
+                await asyncio.sleep(max(2, HORDE_POLL_SECONDS))
+                state = await horde_check_job(job_id)
+                if state["state"] == "faulted":
+                    detail = state.get("detail", "علت نامشخص")
+                    finish_horde_job(job_id, "error", detail)
+                    raise HordeFailedError(job_id, "درخواست تولید تصویر ناموفق شد.\nعلت: " + detail)
+                if state["state"] == "done":
+                    return state["image"], job_id
+        except HordeFailedError:
+            raise
+        except Exception as exc:
+            # The Horde request already exists. A transient status/network error
+            # must not release its quota while the job may still complete.
+            raise HordePendingError(
+                job_id,
+                "درخواست در AI Horde ثبت شده اما بررسی وضعیت موقتاً ناموفق بود؛ "
+                "سهمیه رزرو می‌ماند و با /jobs پیگیری کن.",
+            ) from exc
     raise HordePendingError(job_id, "زمان انتظار این نوبت تمام شد، اما درخواست ممکن است هنوز در صف باشد. با دستور /jobs وضعیت را بررسی کن؛ درخواست دوباره ثبت نکن.")
 
 LAST_SITE_DEBUG = ""
@@ -2594,37 +2667,36 @@ def reserve_subscription_quota(user_id: int, kind: str) -> tuple[bool, int, int]
         return True, text_limit, image_limit
     if plan == "free":
         left = free_daily_left(user_id, kind)
-        if left <= 0: return False, 0, 0
-        # Free counters are incremented only after a successful response.
+        if left <= 0:
+            return False, 0, 0
         return True, left, 0
+    day = tehran_day()
     with db() as c:
-        c.execute("INSERT OR IGNORE INTO subscription_daily_usage(user_id,day) VALUES(?,?)", (int(user_id), tehran_day()))
+        c.execute("INSERT OR IGNORE INTO subscription_daily_usage(user_id,day) VALUES(?,?)", (int(user_id), day))
         col, limit = ("text_count", text_limit) if kind == "text" else ("image_count", image_limit)
-        cur = c.execute(f"UPDATE subscription_daily_usage SET {col}={col}+1 WHERE user_id=? AND day=? AND {col}<?", (int(user_id), tehran_day(), limit))
-        row = c.execute("SELECT text_count,image_count FROM subscription_daily_usage WHERE user_id=? AND day=?", (int(user_id), tehran_day())).fetchone()
+        cur = c.execute(
+            f"UPDATE subscription_daily_usage SET {col}={col}+1 WHERE user_id=? AND day=? AND {col}<?",
+            (int(user_id), day, limit),
+        )
+        row = c.execute(
+            "SELECT text_count,image_count FROM subscription_daily_usage WHERE user_id=? AND day=?",
+            (int(user_id), day),
+        ).fetchone()
     return cur.rowcount == 1, max(0, text_limit-int(row[0])), max(0, image_limit-int(row[1]))
 
-def release_subscription_quota(user_id: int, kind: str):
-    if current_subscription_plan(user_id) == "free": return
+def release_subscription_quota(user_id: int, kind: str, day=None):
+    """Release the reservation on the exact Tehran day it was originally made."""
     col = "text_count" if kind == "text" else "image_count"
+    day = day or tehran_day()
     with db() as c:
-        c.execute(f"UPDATE subscription_daily_usage SET {col}=MAX(0,{col}-1) WHERE user_id=? AND day=?", (int(user_id), tehran_day()))
+        c.execute(
+            f"UPDATE subscription_daily_usage SET {col}=MAX(0,{col}-1) WHERE user_id=? AND day=?",
+            (int(user_id), day),
+        )
 
 def subscription_set_plan(user_id: int, plan: str, days=30):
-    if plan not in ("plus", "pro"): raise ValueError("Invalid subscription plan")
-    now = datetime.now(timezone.utc)
     with db() as c:
-        row = c.execute("SELECT plan,expires_at FROM subscriptions WHERE user_id=?", (int(user_id),)).fetchone()
-        start = now
-        if row and row["plan"] == plan:
-            try:
-                old_exp = datetime.fromisoformat(str(row["expires_at"]).replace("Z", "+00:00"))
-                if old_exp > now: start = old_exp
-            except Exception: pass
-        expiry = start + timedelta(days=int(days))
-        c.execute("INSERT INTO subscriptions(user_id,plan,starts_at,expires_at,nsfw_enabled,updated_at) VALUES(?,?,?,?,1,?) "
-                  "ON CONFLICT(user_id) DO UPDATE SET plan=excluded.plan,starts_at=excluded.starts_at,expires_at=excluded.expires_at,updated_at=excluded.updated_at",
-                  (int(user_id), plan, start.isoformat(), expiry.isoformat(), now.isoformat()))
+        _activate_subscription_in_transaction(c, int(user_id), plan, days)
 
 def subscription_text(user_id: int, lang="fa"):
     plan = current_subscription_plan(user_id); tused, iused = subscription_usage(user_id)
@@ -3383,7 +3455,14 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not ok:
             await q.answer((f"⏳ هنوز تأیید نشده: {err[:120]}" if lang != "en" else f"⏳ Not confirmed yet: {err[:120]}"), show_alert=False)
             return
-        credit_gateway_payment(request_id, ref_id)
+        if not credit_gateway_payment(request_id, ref_id):
+            with db() as c:
+                latest = c.execute("SELECT status FROM payment_requests WHERE id=?", (request_id,)).fetchone()
+            if latest and latest["status"] == "approved":
+                await q.answer(b(lang, "این فاکتور هم‌زمان تأیید شد.", "This invoice was approved concurrently."), show_alert=False)
+            else:
+                await q.answer(b(lang, "تأیید پرداخت ثبت نشد؛ دوباره تلاش کن.", "Payment approval was not recorded; please retry."), show_alert=True)
+            return
         if req["plan"] not in ("plus", "pro"):
             grant_referral_on_first_approval(user_id)
         await q.edit_message_text(
@@ -3435,7 +3514,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await q.answer(b(lang, "این درخواست هم‌زمان بررسی شده است.", "This request is being reviewed by another admin."),show_alert=False); return
             if decision == "approve":
                 if req["plan"] in ("plus", "pro"):
-                    pass  # activated immediately after the payment transaction commits
+                    _activate_subscription_in_transaction(c, int(req["user_id"]), req["plan"], 30)
                 else:
                     tenths=int(req["tokens"])*10
                     c.execute("INSERT OR IGNORE INTO wallets(user_id) VALUES(?)",(req["user_id"],))
@@ -3444,11 +3523,8 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     c.execute("INSERT INTO wallet_transactions(user_id,delta_tenths,kind,description,created_at) VALUES(?,?,?,?,?)",
                               (req["user_id"],tenths,"purchase",f"تأیید پرداخت #{req_id}",datetime.now(timezone.utc).isoformat()))
         ref_bonus_user = None
-        if decision == "approve":
-            if req["plan"] in ("plus", "pro"):
-                subscription_set_plan(int(req["user_id"]), req["plan"], 30)
-            else:
-                ref_bonus_user = grant_referral_on_first_approval(int(req["user_id"]))
+        if decision == "approve" and req["plan"] not in ("plus", "pro"):
+            ref_bonus_user = grant_referral_on_first_approval(int(req["user_id"]))
         notify_err = ""
         try:
             if decision == "approve":
@@ -3991,6 +4067,7 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 msg = subscription_required_message(image_model, "image", lang)
                 await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(("ارتقای اشتراک به Pro" if required == "pro" else "ارتقای اشتراک به Plus") if lang != "en" else ("Upgrade to Pro" if required == "pro" else "Upgrade to Plus"), callback_data="subscriptions")]]))
                 return
+            image_quota_day = tehran_day()
             quota_ok, _, _ = reserve_subscription_quota(user_id, "image")
             if not quota_ok:
                 limit = subscription_limits(current_subscription_plan(user_id))[1]
@@ -4026,7 +4103,7 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await status_msg.delete()
             except Exception as e:
                 if image_reservation_open:
-                    release_subscription_quota(user_id, "image")
+                    release_subscription_quota(user_id, "image", image_quota_day)
                 record_usage(user_id, "kaya", image_model, "image", status="error", detail=str(e))
                 if image_delivered and not image_reservation_open:
                     logging.getLogger("drn").exception("post-delivery step failed")
@@ -4035,6 +4112,7 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         image_plan = current_subscription_plan(user_id)
         image_quota_reserved = False
+        image_quota_day = tehran_day()
         if image_plan in ("plus", "pro"):
             quota_ok, _, _ = reserve_subscription_quota(user_id, "image")
             if not quota_ok:
@@ -4053,6 +4131,8 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         context.user_data["_free_kind"] = "image"
         status_msg = await update.message.reply_text(t(lang, "img_wait_free"))
+        image_delivered = False
+        free_image_counted = False
         try:
             image_url, job_id = await image_generate(
                 prompt, image_model, user_id=user_id,
@@ -4061,19 +4141,24 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             if image_url.startswith("http://") or image_url.startswith("https://"):
                 await update.message.reply_photo(photo=image_url, caption=(t(lang, "img_free_job_cap", job_id=job_id) if lang == "en" else f"تولید شد | Job: {job_id}"))
+                image_delivered = True
             elif image_url.startswith("data:"):
                 import base64
                 from io import BytesIO
                 raw = base64.b64decode(image_url.split(",", 1)[1])
                 await update.message.reply_photo(photo=BytesIO(raw), caption=b(lang, f"تولید شد | Job: {job_id}", f"Done | Job: {job_id}"))
+                image_delivered = True
             else:
                 await update.message.reply_text(t(lang, "img_free_no_url") if lang == "en" else "خروجی تصویر دریافت شد اما قالب URL ناشناخته است.")
             record_usage(user_id, "horde", "auto-top-7", "image", status="ok", detail=f"job={job_id}")
             if image_plan == "free":
                 free_usage_add(user_id, "image")
+                free_image_counted = True
             finish_horde_job(job_id, "ok", f"job={job_id}")
             await status_msg.delete()
         except HordePendingError as e:
+            # The job was persisted at submission with its original quota tier/day.
+            # INSERT OR IGNORE keeps this compatibility call idempotent.
             save_horde_job(e.job_id, user_id, update.effective_chat.id, image_model, prompt)
             record_usage(user_id, "horde", "auto-top-7", "image", status="pending", detail=f"job={e.job_id}")
             if image_plan == "free":
@@ -4081,12 +4166,35 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await status_msg.edit_text(t(lang, "img_free_pending", job_id=e.job_id) if lang == "en" else "⏳ تصویر هنوز در صف یا پردازش است.\nدرخواست را دوباره نفرست؛ برای پیگیری /jobs را بزن.\nشناسه: " + e.job_id)
         except HordeFailedError as e:
             if image_quota_reserved:
-                release_subscription_quota(user_id, "image")
+                release_subscription_quota(user_id, "image", image_quota_day)
             record_usage(user_id, "horde", "auto-top-7", "image", status="error", detail=f"job={e.job_id}; {str(e)}")
             await status_msg.edit_text(t(lang, "img_free_failed", err=localize_error(e, lang)[:1200], job_id=e.job_id) if lang == "en" else "تولید ⚠️ تصویر کامل نشد.\n" + str(e)[:1200] + f"\nشناسه: {e.job_id}")
         except Exception as e:
+            if image_delivered:
+                if image_plan == "free" and not free_image_counted:
+                    free_usage_add(user_id, "image")
+                finish_horde_job(job_id, "ok", f"job={job_id}; delivered before post-delivery error")
+                logging.getLogger("drn").exception("post-delivery image step failed")
+                return
+            pending_job = None
+            if "job_id" in locals():
+                with db() as c:
+                    pending_job = c.execute(
+                        "SELECT status FROM horde_jobs WHERE job_id=? AND user_id=?",
+                        (job_id, user_id),
+                    ).fetchone()
+            if pending_job and pending_job["status"] == "pending":
+                if image_plan == "free":
+                    free_usage_add(user_id, "image")
+                record_usage(user_id, "horde", "auto-top-7", "image", status="pending",
+                             detail=f"job={job_id}; Telegram delivery will be retried")
+                await status_msg.edit_text(
+                    t(lang, "img_free_pending", job_id=job_id) if lang == "en"
+                    else "⏳ تصویر تولید شده و ارسال آن در صف پیگیری است. درخواست را دوباره نفرست؛ /jobs را بررسی کن.\nشناسه: " + job_id
+                )
+                return
             if image_quota_reserved:
-                release_subscription_quota(user_id, "image")
+                release_subscription_quota(user_id, "image", image_quota_day)
             record_usage(user_id, "horde", "auto-top-7", "image", status="error", detail=str(e))
             await status_msg.edit_text(t(lang, "img_free_err", err=localize_error(e, lang)[:1200]) if lang == "en" else "مشکل ⚠️ در ارسال یا دریافت تصویر:\n" + str(e)[:1200])
         return
@@ -4096,6 +4204,7 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     bill_src, bill_note, actual_tenths = "", "", None
     paid_max_tokens = None  # no per-message token cap
     quota_reserved = False
+    quota_reserved_day = tehran_day()
     active_plan = current_subscription_plan(user_id)
     has_subscription = active_plan in ("plus", "pro")
     is_paid_subscription = provider == "kaya" and has_subscription
@@ -4204,7 +4313,7 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
             free_usage_add(user_id, "text")
     except Exception as e:
         if quota_reserved:
-            release_subscription_quota(user_id, "text")
+            release_subscription_quota(user_id, "text", quota_reserved_day)
         if paid_text_reserved:
             wallet_refund(user_id, reserve_tenths, "text", "بازپرداخت پیام متنی ناموفق KayaAI", refund_key=f"txt_err:{text_hold}", hold_id=text_hold)
         # Remove the failed user turn so it does not poison future context.
@@ -4263,15 +4372,36 @@ def release_horde_job(job_id):
         c.execute("UPDATE horde_jobs SET status='pending' WHERE job_id=? AND status='delivering'", (job_id,))
 
 def fail_horde_job(job, detail):
-    """Close a failed job and give today's free quota back."""
-    finish_horde_job(job["job_id"], "error", detail)
-    created = datetime.fromisoformat(job["created_at"]) + timedelta(hours=3, minutes=30)
+    """Fail a queued job and refund its original quota exactly once."""
+    created = datetime.fromisoformat(str(job["created_at"]).replace("Z", "+00:00"))
+    fallback_day = str((created + timedelta(hours=3, minutes=30)).date())
+    try:
+        quota_day = str(job["quota_day"] or fallback_day)
+        quota_plan = str(job["quota_plan"] or "free")
+    except (KeyError, IndexError):
+        quota_day, quota_plan = fallback_day, "free"
     with db() as c:
-        # Refund the quota against the same Tehran calendar day on which
-        # the image request was created. Do not compare it with today's date:
-        # delayed failures must still refund the original reservation.
-        c.execute("UPDATE free_usage SET count=MAX(0,count-1) WHERE user_id=? AND day=? AND kind='image'",
-                  (job["user_id"], str(created.date())))
+        cur = c.execute(
+            "UPDATE horde_jobs SET status='error' WHERE job_id=? AND status IN ('pending','delivering')",
+            (job["job_id"],),
+        )
+        if cur.rowcount != 1:
+            return False
+        if quota_plan in ("plus", "pro"):
+            c.execute(
+                "UPDATE subscription_daily_usage SET image_count=MAX(0,image_count-1) WHERE user_id=? AND day=?",
+                (int(job["user_id"]), quota_day),
+            )
+        else:
+            c.execute(
+                "UPDATE free_usage SET count=MAX(0,count-1) WHERE user_id=? AND day=? AND kind='image'",
+                (int(job["user_id"]), quota_day),
+            )
+        c.execute(
+            "UPDATE usage SET status='error',detail=? WHERE provider='horde' AND kind='image' AND detail=?",
+            ((detail or f"job={job['job_id']}")[:1000], f"job={job['job_id']}"),
+        )
+    return True
 
 async def deliver_horde_jobs(app):
     with db() as c:
