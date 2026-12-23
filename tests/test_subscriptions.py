@@ -164,7 +164,8 @@ class SubscriptionTests(unittest.TestCase):
 
         with patch.object(bot.httpx, "AsyncClient", side_effect=lambda *a, **k: Client()), \
              patch.object(bot, "horde_check_job", AsyncMock(side_effect=RuntimeError("temporary network error"))), \
-             patch.object(bot.time, "monotonic", return_value=100.0):
+             patch.object(bot, "HORDE_TIMEOUT_SECONDS", 30), \
+             patch.object(bot.asyncio, "sleep", AsyncMock()):
             with self.assertRaises(bot.HordePendingError):
                 asyncio.run(bot.image_generate("test prompt", "model", user_id=uid, chat_id=uid))
 
