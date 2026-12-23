@@ -1,0 +1,100 @@
+"""Offline tests for money, history and admin logic. Run: python -m unittest discover tests"""
+import asyncio, os, sys, tempfile, unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+_tmp = tempfile.mkdtemp()
+# Always a temporary database: the tests must never touch the real wallet data.
+os.environ.update(TELEGRAM_BOT_TOKEN="1:test", ADMIN_ID="7", ADMIN_PASSWORD="pw",
+                  DB_PATH=os.path.join(_tmp, "test.sqlite3"), BACKUP_DIR=os.path.join(_tmp, "backups"))
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import bot
+
+bot.DB_PATH = os.environ["DB_PATH"]
+bot.BACKUP_DIR = os.environ["BACKUP_DIR"]
+bot.ADMIN_ID, bot.ADMIN_PASSWORD = 7, "pw"
+bot.init_db(); bot.init_lang_db(); bot.init_admin_db()
+
+def balance(uid):
+    return int(bot.wallet_balance(uid)["balance_tenths"])
+
+class Core(unittest.TestCase):
+    def test_reservation_returns_after_crash(self):
+        bot.wallet_add_tokens(1, 100, "t")
+        self.assertTrue(bot.wallet_reserve(1, 400, "text", "r"))
+        bot.recover_wallet_holds()
+        self.assertEqual(balance(1), 1000)
+
+    def test_gateway_credit_only_once(self):
+        rid, _ = bot.wallet_create_payment(2, 50)
+        self.assertTrue(bot.credit_gateway_payment(rid, "A"))
+        self.assertFalse(bot.credit_gateway_payment(rid, "A"))
+        self.assertEqual(balance(2), 500)
+
+    def test_gift_is_not_a_purchase(self):
+        bot.wallet_add_tokens(3, 5, "g", kind="gift")
+        self.assertEqual(bot.wallet_balance(3)["purchased_tenths"], 0)
+
+    def test_history_survives_restart_and_can_be_cleared(self):
+        ctx = MagicMock(); ctx.user_data = {}
+        for i in range(10):
+            bot.save_history(4, "kaya", f"q{i}", f"a{i}")
+        history = bot.get_history(ctx, 4, "kaya")
+        self.assertEqual(history[-1]["content"], "a9")
+        self.assertLessEqual(len(history), 12)
+        bot.clear_history(ctx, 4); ctx.user_data = {}
+        self.assertEqual(bot.get_history(ctx, 4, "kaya"), [])
+
+    def test_backup_has_no_chat_text(self):
+        import sqlite3
+        bot.save_history(5, "kaya", "secret", "answer")
+        con = sqlite3.connect(bot.make_backup())
+        self.assertEqual(con.execute("SELECT COUNT(*) FROM chat_history").fetchone()[0], 0)
+        con.close()
+
+    def test_queued_image_delivered_once(self):
+        bot.save_horde_job("j1", 6, 6, "m", "p")
+        app = MagicMock(); app.bot.send_photo = AsyncMock()
+        with patch.object(bot, "horde_check_job", AsyncMock(return_value={"state": "done", "image": "https://x/y.png"})):
+            asyncio.run(bot.deliver_horde_jobs(app)); asyncio.run(bot.deliver_horde_jobs(app))
+        self.assertEqual(app.bot.send_photo.await_count, 1)
+
+    def test_failed_delivery_is_retried_and_failed_job_refunds_quota(self):
+        bot.save_horde_job("j2", 8, 8, "m", "p"); bot.free_usage_add(8, "image")
+        app = MagicMock(); app.bot.send_photo = AsyncMock(side_effect=RuntimeError("net")); app.bot.send_message = AsyncMock()
+        with patch.object(bot, "horde_check_job", AsyncMock(return_value={"state": "done", "image": "https://x"})):
+            asyncio.run(bot.deliver_horde_jobs(app))
+        self.assertEqual(len(bot.pending_horde_jobs(8)), 1)
+        with patch.object(bot, "horde_check_job", AsyncMock(return_value={"state": "faulted", "detail": "x"})):
+            asyncio.run(bot.deliver_horde_jobs(app))
+        self.assertEqual(bot.free_usage_count(8, "image"), 0)
+
+
+    def test_legacy_wallet_route_shows_subscription_only(self):
+        text = bot.wallet_text(99, "fa")
+        self.assertIn("اشتراک VIP", text)
+        self.assertNotIn("توکن به کیف", text)
+        self.assertNotIn("موجودی", text)
+        self.assertNotIn("کیف پول", text)
+
+
+    def test_batch_image_ids_are_normalized_for_sync_generation(self):
+        self.assertEqual(
+            bot.kaya_image_execution_model("google/gemini-3.1-flash-lite-image:batch"),
+            "google/gemini-3.1-flash-lite-image",
+        )
+        self.assertEqual(
+            bot.kaya_image_execution_model("google/gemini-nano-banana-3:batch"),
+            "google/gemini-nano-banana-3",
+        )
+        self.assertEqual(
+            bot.kaya_image_execution_model("google/gemini-nano-banana-3"),
+            "google/gemini-nano-banana-3",
+        )
+
+    def test_admin_session(self):
+        self.assertFalse(bot.admin_session_active(7))
+        bot.admin_session_start(7)
+        self.assertTrue(bot.admin_session_active(7))
+
+if __name__ == "__main__":
+    unittest.main()
