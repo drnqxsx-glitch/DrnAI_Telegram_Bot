@@ -4155,7 +4155,7 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await status_msg.edit_text(t(lang, "img_free_failed", err=localize_error(e, lang)[:1200], job_id=e.job_id) if lang == "en" else "تولید ⚠️ تصویر کامل نشد.\n" + str(e)[:1200] + f"\nشناسه: {e.job_id}")
         except Exception as e:
             if image_quota_reserved:
-                release_subscription_quota(user_id, "image")
+                release_subscription_quota(user_id, "image", image_quota_day)
             record_usage(user_id, "horde", "auto-top-7", "image", status="error", detail=str(e))
             await status_msg.edit_text(t(lang, "img_free_err", err=localize_error(e, lang)[:1200]) if lang == "en" else "مشکل ⚠️ در ارسال یا دریافت تصویر:\n" + str(e)[:1200])
         return
