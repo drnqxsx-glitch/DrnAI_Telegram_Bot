@@ -2247,15 +2247,26 @@ async def image_generate(prompt: str, model: str = "", user_id=None, chat_id=Non
         if user_id is not None and chat_id is not None:
             save_horde_job(job_id, user_id, chat_id, model, prompt)
         deadline = time.monotonic() + HORDE_TIMEOUT_SECONDS
-        while time.monotonic() < deadline:
-            await asyncio.sleep(max(2, HORDE_POLL_SECONDS))
-            state = await horde_check_job(job_id)
-            if state["state"] == "faulted":
-                detail = state.get("detail", "علت نامشخص")
-                finish_horde_job(job_id, "error", detail)
-                raise HordeFailedError(job_id, "درخواست تولید تصویر ناموفق شد.\nعلت: " + detail)
-            if state["state"] == "done":
-                return state["image"], job_id
+        try:
+            while time.monotonic() < deadline:
+                await asyncio.sleep(max(2, HORDE_POLL_SECONDS))
+                state = await horde_check_job(job_id)
+                if state["state"] == "faulted":
+                    detail = state.get("detail", "علت نامشخص")
+                    finish_horde_job(job_id, "error", detail)
+                    raise HordeFailedError(job_id, "درخواست تولید تصویر ناموفق شد.\nعلت: " + detail)
+                if state["state"] == "done":
+                    return state["image"], job_id
+        except HordeFailedError:
+            raise
+        except Exception as exc:
+            # The Horde request already exists. A transient status/network error
+            # must not release its quota while the job may still complete.
+            raise HordePendingError(
+                job_id,
+                "درخواست در AI Horde ثبت شده اما بررسی وضعیت موقتاً ناموفق بود؛ "
+                "سهمیه رزرو می‌ماند و با /jobs پیگیری کن.",
+            ) from exc
     raise HordePendingError(job_id, "زمان انتظار این نوبت تمام شد، اما درخواست ممکن است هنوز در صف باشد. با دستور /jobs وضعیت را بررسی کن؛ درخواست دوباره ثبت نکن.")
 
 LAST_SITE_DEBUG = ""
@@ -4120,6 +4131,8 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         context.user_data["_free_kind"] = "image"
         status_msg = await update.message.reply_text(t(lang, "img_wait_free"))
+        image_delivered = False
+        free_image_counted = False
         try:
             image_url, job_id = await image_generate(
                 prompt, image_model, user_id=user_id,
@@ -4128,16 +4141,19 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             if image_url.startswith("http://") or image_url.startswith("https://"):
                 await update.message.reply_photo(photo=image_url, caption=(t(lang, "img_free_job_cap", job_id=job_id) if lang == "en" else f"تولید شد | Job: {job_id}"))
+                image_delivered = True
             elif image_url.startswith("data:"):
                 import base64
                 from io import BytesIO
                 raw = base64.b64decode(image_url.split(",", 1)[1])
                 await update.message.reply_photo(photo=BytesIO(raw), caption=b(lang, f"تولید شد | Job: {job_id}", f"Done | Job: {job_id}"))
+                image_delivered = True
             else:
                 await update.message.reply_text(t(lang, "img_free_no_url") if lang == "en" else "خروجی تصویر دریافت شد اما قالب URL ناشناخته است.")
             record_usage(user_id, "horde", "auto-top-7", "image", status="ok", detail=f"job={job_id}")
             if image_plan == "free":
                 free_usage_add(user_id, "image")
+                free_image_counted = True
             finish_horde_job(job_id, "ok", f"job={job_id}")
             await status_msg.delete()
         except HordePendingError as e:
@@ -4154,6 +4170,29 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
             record_usage(user_id, "horde", "auto-top-7", "image", status="error", detail=f"job={e.job_id}; {str(e)}")
             await status_msg.edit_text(t(lang, "img_free_failed", err=localize_error(e, lang)[:1200], job_id=e.job_id) if lang == "en" else "تولید ⚠️ تصویر کامل نشد.\n" + str(e)[:1200] + f"\nشناسه: {e.job_id}")
         except Exception as e:
+            if image_delivered:
+                if image_plan == "free" and not free_image_counted:
+                    free_usage_add(user_id, "image")
+                finish_horde_job(job_id, "ok", f"job={job_id}; delivered before post-delivery error")
+                logging.getLogger("drn").exception("post-delivery image step failed")
+                return
+            pending_job = None
+            if "job_id" in locals():
+                with db() as c:
+                    pending_job = c.execute(
+                        "SELECT status FROM horde_jobs WHERE job_id=? AND user_id=?",
+                        (job_id, user_id),
+                    ).fetchone()
+            if pending_job and pending_job["status"] == "pending":
+                if image_plan == "free":
+                    free_usage_add(user_id, "image")
+                record_usage(user_id, "horde", "auto-top-7", "image", status="pending",
+                             detail=f"job={job_id}; Telegram delivery will be retried")
+                await status_msg.edit_text(
+                    t(lang, "img_free_pending", job_id=job_id) if lang == "en"
+                    else "⏳ تصویر تولید شده و ارسال آن در صف پیگیری است. درخواست را دوباره نفرست؛ /jobs را بررسی کن.\nشناسه: " + job_id
+                )
+                return
             if image_quota_reserved:
                 release_subscription_quota(user_id, "image", image_quota_day)
             record_usage(user_id, "horde", "auto-top-7", "image", status="error", detail=str(e))
