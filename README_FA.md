@@ -9,7 +9,7 @@
 ```bash
 pkg install curl unzip python -y
 mkdir -p ~/bin
-curl -fL https://raw.githubusercontent.com/drnqxsx-glitch/DrnAI_Telegram_Bot/release/4.1.35/drnai -o ~/bin/drnai
+curl -fL https://raw.githubusercontent.com/drnqxsx-glitch/DrnAI_Telegram_Bot/release/4.1.36/drnai -o ~/bin/drnai
 chmod +x ~/bin/drnai
 grep -qxF 'export PATH="$HOME/bin:$PATH"' ~/.bashrc || echo 'export PATH="$HOME/bin:$PATH"' >> ~/.bashrc
 export PATH="$HOME/bin:$PATH"
@@ -54,3 +54,10 @@ drnai
 - Backend فقط روی `127.0.0.1` گوش می‌دهد.
 - اگر به‌روزرسانی یا تست شکست بخورد، نسخه فعال تغییر نمی‌کند.
 - Termux باید اجازه اجرای پس‌زمینه داشته باشد.
+
+
+## وضعیت همگام‌سازی API و صورتحساب
+
+- موتور هوش مصنوعی و قواعد قیمت پلن‌ها از Core مشترک 4.1.39 بارگذاری می‌شوند.
+- API محلی 0.1.3 فقط برای سازگاری با کلاینت قدیمی نگه داشته شده است؛ API اصلی اپلیکیشن همچنان Backend 5.3.4 است.
+- چت VIP در API محلی قدیمی عمداً غیرفعال می‌ماند تا مسیر یکپارچهٔ تسویه و کنترل هم‌زمانی API جدید به آن منتقل و با تست‌های بین‌پردازه‌ای تأیید شود. این محدودیت به چت ربات تلگرام مربوط نیست.
