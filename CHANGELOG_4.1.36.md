@@ -1,0 +1,17 @@
+# DrnAI Bot 4.1.36 — Shared AI Core
+
+## Changes
+- Replace the duplicated Telegram AI engine in `bot.py` with a compatibility entry point to `android_backend/shared_core.py`.
+- Synchronize the shared Core implementation from Android app 4.2.9 / Backend API 5.3.4; Core version is 4.1.39.
+- Keep the existing Telegram command handlers and Termux `drnai` process manager entry point.
+- Update local API health metadata to report bot release 4.1.36, Core 4.1.39, and API 0.1.3 separately.
+- Keep the legacy local API VIP-chat safeguard in place; paid-chat parity is not enabled until the shared API migration and cross-process billing tests are complete.
+
+## Validation
+- Add regression tests proving the bot imports the shared Core and exposes the current subscription prices.
+- CI compiles the bot, local API and shared Core, checks shell scripts, and runs offline tests.
+
+## Versions
+- Telegram Bot: 4.1.36
+- Shared AI Core: 4.1.39
+- Legacy local API compatibility layer: 0.1.3
