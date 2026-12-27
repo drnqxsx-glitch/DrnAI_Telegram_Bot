@@ -1,6 +1,6 @@
-# DrnAI v4.1.35 — مدیریت یکپارچه Bot و Backend
+# DrnAI v4.1.36 — مدیریت یکپارچه Bot و Backend
 
-این نسخه فرمان واحد `drnai` را برای مدیریت ربات تلگرام، AI Core داخلی و Backend محلی اندروید اضافه می‌کند.
+این نسخه فرمان واحد `drnai` را برای مدیریت ربات تلگرام و Backend محلی حفظ می‌کند؛ موتور هوش مصنوعی اکنون از فایل Core مشترک با اپ اندروید بارگذاری می‌شود.
 
 ## نصب یک‌باره فرمان
 
@@ -9,7 +9,7 @@
 ```bash
 pkg install curl unzip python -y
 mkdir -p ~/bin
-curl -fL https://raw.githubusercontent.com/drnqxsx-glitch/DrnAI_Telegram_Bot/release/4.1.35/drnai -o ~/bin/drnai
+curl -fL https://raw.githubusercontent.com/drnqxsx-glitch/DrnAI_Telegram_Bot/release/4.1.36/drnai -o ~/bin/drnai
 chmod +x ~/bin/drnai
 grep -qxF 'export PATH="$HOME/bin:$PATH"' ~/.bashrc || echo 'export PATH="$HOME/bin:$PATH"' >> ~/.bashrc
 export PATH="$HOME/bin:$PATH"
@@ -42,9 +42,10 @@ drnai
 ## اجزا
 
 - **Telegram Bot:** پردازش پیام‌ها و دستورات تلگرام.
-- **AI Core:** موتور هوش مصنوعی فعلی که در `bot.py` ادغام شده است.
-- **Backend:** سرویس FastAPI محلی روی `127.0.0.1:8765` (قابل تغییر با `DRNAI_API_PORT`).
-- هر دو سرویس از یک فایل `.env` و یک مقدار `DB_PATH` استفاده می‌کنند.
+- **AI Core:** پیاده‌سازی مشترک در `android_backend/shared_core.py`؛ فایل `bot.py` فقط نقطه ورود سازگار با نسخه‌های قبلی است.
+- **Backend:** Backend API 5.3.4 از مسیر `backend_v5/run.py` روی `127.0.0.1:8765` اجرا می‌شود؛ اپ اندروید و ربات از همین Core و فایل SQLite استفاده می‌کنند.
+- هر دو سرویس از یک فایل `.env` و یک مقدار `DB_PATH` استفاده می‌کنند. API جدید مستقیماً `android_backend/shared_core.py` را import می‌کند؛ کپی دوم از موتور AI ندارد.
+- فایل `android_backend/api_server.py` با نسخه 0.1.3 فقط برای سازگاری قدیمی نگه داشته شده و فرمان `drnai` دیگر آن را اجرا نمی‌کند.
 - لاگ‌ها در `~/DrnAI/logs/` و نسخه‌ها در `~/DrnAI/releases/` نگهداری می‌شوند.
 
 ## نکات ایمنی
@@ -54,3 +55,11 @@ drnai
 - Backend فقط روی `127.0.0.1` گوش می‌دهد.
 - اگر به‌روزرسانی یا تست شکست بخورد، نسخه فعال تغییر نمی‌کند.
 - Termux باید اجازه اجرای پس‌زمینه داشته باشد.
+
+
+## وضعیت همگام‌سازی API و صورتحساب
+
+- موتور هوش مصنوعی و قواعد قیمت پلن‌ها از Core مشترک 4.1.39 بارگذاری می‌شوند.
+- Backend API 5.3.4 سرویس فعال اپلیکیشن روی پورت 8765 است؛ API قدیمی 0.1.3 فقط به‌صورت فایل سازگاری باقی مانده و توسط `drnai` اجرا نمی‌شود.
+- API فعال 5.3.4 همان احراز هویت، تاریخچه، سهمیه و صورتحساب اپ را ارائه می‌کند.
+- قفل مدل‌های KayaAI در SQLite نگهداری می‌شود؛ بنابراین درخواست هم‌زمان یک مدل از اپ و ربات در دو فرایند جداگانه صف‌بندی می‌شود.

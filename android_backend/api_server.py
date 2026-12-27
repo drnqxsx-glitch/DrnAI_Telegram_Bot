@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 import bot
 
-app = FastAPI(title="Drn AI Local API", version="0.1.2")
+app = FastAPI(title="Drn AI Local API", version="0.1.3")
 # Native Android client calls loopback only. No wildcard network exposure is needed.
 app.add_middleware(
     CORSMiddleware,
@@ -53,7 +53,7 @@ async def current_user(authorization: Optional[str] = Header(default=None)) -> i
 
 @app.get("/health")
 async def health():
-    return {"ok": True, "service": "Drn AI Local API", "version": "0.1.1", "bot_version": bot.BOT_VERSION}
+    return {"ok": True, "service": "Drn AI Local API", "version": "0.1.3", "bot_version": bot.BOT_RELEASE_VERSION, "core_version": bot.BOT_VERSION}
 
 @app.post("/v1/auth/pair")
 async def pair(req: PairRequest):
@@ -91,8 +91,9 @@ async def me(uid: int = Depends(current_user)):
         "user_id": uid,
         "language": lang,
         "wallet_tokens": round(w["balance_tenths"] / 10, 1),
-        "bot_version": bot.BOT_VERSION,
-        "app_api_version": "0.1.1",
+        "bot_version": bot.BOT_RELEASE_VERSION,
+        "core_version": bot.BOT_VERSION,
+        "app_api_version": "0.1.3",
     }
 
 @app.get("/v1/wallet")

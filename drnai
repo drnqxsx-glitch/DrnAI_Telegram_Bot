@@ -37,7 +37,7 @@ status(){
   bp="$(read_pid "$BASE/bot.pid")"; ap="$(read_pid "$BASE/api.pid")"
   if alive "$bp"; then echo "Telegram Bot: RUNNING (PID $bp)"; else echo "Telegram Bot: STOPPED"; fi
   if alive "$ap"; then echo "Backend API: RUNNING (PID $ap)"; else echo "Backend API: STOPPED"; fi
-  if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 "http://127.0.0.1:$API_PORT/openapi.json" >/dev/null 2>&1; then
+  if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 "http://127.0.0.1:$API_PORT/health" >/dev/null 2>&1; then
     echo "Backend health: OK (127.0.0.1:$API_PORT)"
   else
     echo "Backend health: NOT READY"
@@ -45,7 +45,7 @@ status(){
   if [[ -L "$CURRENT" ]]; then echo "Version: $(basename "$(readlink -f "$CURRENT")")"; fi
 }
 start_all(){
-  [[ -L "$CURRENT" && -f "$CURRENT/bot.py" ]] || die "نسخه نصب‌شده پیدا نشد؛ دستور drnai update را اجرا کن."
+  [[ -L "$CURRENT" && -f "$CURRENT/bot.py" && -f "$CURRENT/backend_v5/run.py" ]] || die "نسخه نصب‌شده پیدا نشد؛ دستور drnai update را اجرا کن."
   [[ -f "$ENV_FILE" ]] || die "فایل تنظیمات $ENV_FILE پیدا نشد."
   local dir="$CURRENT" py
   py="$dir/.venv/bin/python"
@@ -57,8 +57,28 @@ start_all(){
     return 1
   fi
   cd "$dir"
-  say "راه‌اندازی Backend..."
-  nohup "$py" -m uvicorn android_backend.api_server:app --host 127.0.0.1 --port "$API_PORT" >>"$LOGS/backend.log" 2>&1 </dev/null &
+  export DRN_DATA_DIR="$BASE"
+  export DRN_ENV_FILE="$ENV_FILE"
+  export DRN_API_HOST="127.0.0.1"
+  export DRN_API_PORT="$API_PORT"
+  # Ensure the configured database file exists before run.py performs its
+  # non-destructive compatibility check. Schema creation remains in API startup.
+  "$py" - "$ENV_FILE" "$BASE" <<'PY'
+from dotenv import dotenv_values
+from pathlib import Path
+import sys
+env_file, base = map(Path, sys.argv[1:])
+values = dotenv_values(env_file)
+raw = str(values.get("DB_PATH") or "bot_usage.sqlite3").strip()
+db = Path(raw).expanduser()
+if not db.is_absolute():
+    db = base / db
+db.parent.mkdir(parents=True, exist_ok=True)
+db.touch(exist_ok=True)
+print("Existing shared database path:", db)
+PY
+  say "راه‌اندازی Backend API 5.3.4..."
+  nohup "$py" "$dir/backend_v5/run.py" >>"$LOGS/backend.log" 2>&1 </dev/null &
   echo "$!" > "$BASE/api.pid"
   sleep 2
   if ! alive "$(read_pid "$BASE/api.pid")"; then
@@ -66,7 +86,20 @@ start_all(){
     tail -n 40 "$LOGS/backend.log" || true
     die "Backend اجرا نشد؛ لاگ: $LOGS/backend.log"
   fi
-  say "راه‌اندازی Telegram Bot همراه AI Core..."
+  local api_ready=0
+  for _ in {1..30}; do
+    if curl -fsS --max-time 2 "http://127.0.0.1:$API_PORT/health" >/dev/null 2>&1; then
+      api_ready=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$api_ready" -ne 1 ]]; then
+    stop_one "$BASE/api.pid" "Backend API"
+    tail -n 60 "$LOGS/backend.log" || true
+    die "Backend health check ناموفق بود؛ لاگ: $LOGS/backend.log"
+  fi
+  say "Backend API 5.3.4 آماده است؛ راه‌اندازی Telegram Bot همراه AI Core..."
   nohup "$py" "$dir/bot.py" >>"$LOGS/bot.log" 2>&1 </dev/null &
   echo "$!" > "$BASE/bot.pid"
   sleep 2
@@ -141,7 +174,7 @@ PY
   version="${branch#release/}"
   dest="$RELEASES/$version"
   say "آخرین نسخه: $version"
-  if [[ -f "$dest/bot.py" && -x "$dest/.venv/bin/python" ]]; then
+  if [[ -f "$dest/bot.py" && -f "$dest/backend_v5/run.py" && -x "$dest/.venv/bin/python" ]]; then
     say "این نسخه از قبل دریافت و آماده شده است."
   else
     stop_all
@@ -149,7 +182,7 @@ PY
     mkdir "$tmp/source"
     unzip -q "$tmp/source.zip" -d "$tmp/source"
     src="$(find "$tmp/source" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
-    [[ -f "$src/bot.py" && -f "$src/requirements.txt" && -f "$src/android_backend/api_server.py" ]] || die "سورس Bot یا Backend ناقص است."
+    [[ -f "$src/bot.py" && -f "$src/requirements.txt" && -f "$src/backend_v5/run.py" && -f "$src/backend_v5/api_server.py" ]] || die "سورس Bot یا Backend 5.3.4 ناقص است."
     env_source=""
     for f in "$ENV_FILE" "$CURRENT/.env" "$HOME/telegram_ai_bot_v250/.env" "$HOME/DrnAI_update_4.1.34/DrnAI_Telegram_Bot-release-4.1.34/.env"; do
       if [[ -f "$f" ]]; then env_source="$f"; break; fi
@@ -212,8 +245,9 @@ PY
     python -m venv "$tmp/package/.venv"
     "$tmp/package/.venv/bin/python" -m pip install --upgrade pip
     "$tmp/package/.venv/bin/python" -m pip install -r "$tmp/package/requirements.txt"
-    (cd "$tmp/package" && "$tmp/package/.venv/bin/python" -m py_compile bot.py android_backend/api_server.py)
+    (cd "$tmp/package" && "$tmp/package/.venv/bin/python" -m py_compile bot.py android_backend/shared_core.py android_backend/api_server.py backend_v5/api_server.py backend_v5/run.py backend_v5/code_runner.py)
     (cd "$tmp/package" && "$tmp/package/.venv/bin/python" -m unittest discover -s tests -v)
+    (cd "$tmp/package/backend_v5" && "$tmp/package/.venv/bin/python" -m pytest -q tests)
     rm -rf "$dest"
     mv "$tmp/package" "$dest"
     cp "$dest/drnai" "$HOME/bin/drnai.new"
