@@ -106,5 +106,19 @@ class SharedCoreIntegration(unittest.TestCase):
             "go": 99_000, "plus": 299_000, "pro": 599_000, "max": 999_000
         })
 
+    def test_shared_kaya_model_lock_serializes_independent_clients(self):
+        async def scenario():
+            acquired = asyncio.Event()
+            async def waiter():
+                async with bot.kaya_lock("test/bot-shared-model-lock"):
+                    acquired.set()
+            async with bot.kaya_lock("test/bot-shared-model-lock"):
+                task = asyncio.create_task(waiter())
+                await asyncio.sleep(0.15)
+                self.assertFalse(acquired.is_set())
+            await asyncio.wait_for(task, timeout=2)
+            self.assertTrue(acquired.is_set())
+        asyncio.run(scenario())
+
 if __name__ == "__main__":
     unittest.main()
