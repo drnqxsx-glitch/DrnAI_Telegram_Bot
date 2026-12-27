@@ -410,5 +410,5 @@ def test_backend_and_telegram_import_the_exact_same_core_module():
     import bot
     assert api.core is bot
     assert api.core.BOT_VERSION == "4.1.39"
-    assert api.core.__file__.replace("\\\\", "/").endswith("android_backend/shared_core.py")
+    assert api.core.__file__.endswith("android_backend/shared_core.py")
     assert bot.BOT_RELEASE_VERSION == "4.1.36"
