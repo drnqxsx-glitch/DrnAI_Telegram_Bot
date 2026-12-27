@@ -4,6 +4,7 @@
 - Replace the duplicated Telegram AI engine in `bot.py` with a compatibility entry point to `android_backend/shared_core.py`.
 - Synchronize the shared Core implementation from Android app 4.2.9 / Backend API 5.3.4; Core version is 4.1.39.
 - Keep the existing Telegram command handlers and Termux `drnai` process manager entry point.
+- Preserve atomic subscription-payment settlement and exactly-once refunds for failed queued image jobs.
 - Update local API health metadata to report bot release 4.1.36, Core 4.1.39, and API 0.1.3 separately.
 - Keep the legacy local API VIP-chat safeguard in place; paid-chat parity is not enabled until the shared API migration and cross-process billing tests are complete.
 
