@@ -1,6 +1,7 @@
 #!/data/data/com.termux/files/usr/bin/bash
-set -e
-PROJECT="$HOME/telegram_ai_bot_v250"
-cd "$PROJECT"
-source android_backend/.venv/bin/activate
-exec uvicorn android_backend.api_server:app --host 127.0.0.1 --port 8765
+set -Eeuo pipefail
+if [[ -x "$HOME/bin/drnai" ]]; then
+  exec "$HOME/bin/drnai" start
+fi
+echo "Install the unified DrnAI manager first (see README_FA.md)."
+exit 1
