@@ -1,52 +1,56 @@
-# Drn AI Bot v4.1.34
+# DrnAI v4.1.35 — مدیریت یکپارچه Bot و Backend
 
-ربات تلگرام Drn AI برای اجرا در Termux. این نسخه شامل اصلاحات اتمیک پرداخت، مدیریت سهمیه درخواست‌های تصویر و پایداری پیگیری AI Horde است.
+این نسخه فرمان واحد `drnai` را برای مدیریت ربات تلگرام، AI Core داخلی و Backend محلی اندروید اضافه می‌کند.
 
-## به‌روزرسانی امن در Termux
+## نصب یک‌باره فرمان
 
-> پیش از شروع، ربات فعلی را در پنجره Termux خودش با Ctrl+C متوقف کن. پوشه و فایل‌های نسخه قبلی حذف یا بازنویسی نمی‌شوند.
-
-1. فایل ZIP نسخه را از صفحه انتشار GitHub دریافت و در پوشه Downloads گوشی ذخیره کن.
-2. در Termux دسترسی حافظه و ابزار استخراج را آماده کن:
+ابتدا ربات قدیمی را با `Ctrl+C` متوقف کن. سپس در Termux اجرا کن:
 
 ```bash
-termux-setup-storage
-pkg update -y
-pkg install python unzip -y
+pkg install curl unzip python -y
+mkdir -p ~/bin
+curl -fL https://raw.githubusercontent.com/drnqxsx-glitch/DrnAI_Telegram_Bot/release/4.1.35/drnai -o ~/bin/drnai
+chmod +x ~/bin/drnai
+grep -qxF 'export PATH="$HOME/bin:$PATH"' ~/.bashrc || echo 'export PATH="$HOME/bin:$PATH"' >> ~/.bashrc
+export PATH="$HOME/bin:$PATH"
 ```
 
-3. سورس ZIP را استخراج کن:
+فایل `.env` باید از نصب قبلی در یکی از مسیرهای شناخته‌شده موجود باشد. فرمان آن را به `~/DrnAI/.env` منتقل می‌کند و مقدار `DB_PATH` را حفظ می‌کند. دیتابیس SQLite پیش از ارتقا با SQLite backup API پشتیبان‌گیری و بررسی سلامت می‌شود.
+
+## اجرای روزمره
 
 ```bash
-mkdir -p ~/DrnAI_update
-unzip -o ~/storage/downloads/DrnAI_Telegram_Bot-4.1.34.zip -d ~/DrnAI_update
+drnai
 ```
 
-4. پوشه‌ای را که فایل bot.py دارد پیدا کن و اسکریپت انتقال امن را اجرا کن. مسیر پیش‌فرض نسخه قبلی در دستور زیر ~/telegram_ai_bot_v250 است؛ اگر پوشه ربات فعلی نام دیگری دارد، همان مسیر را جایگزین کن:
+بدون آرگومان، آخرین شاخه `release/x.y.z` را دریافت می‌کند، محیط مجازی اختصاصی می‌سازد، وابستگی‌های Bot و Backend را نصب می‌کند، کدها را کامپایل و تست‌ها را اجرا می‌کند و سپس هر دو سرویس را راه‌اندازی می‌کند.
 
-```bash
-BOT_FILE="$(find ~/DrnAI_update -maxdepth 3 -type f -name bot.py -print -quit)"
-NEW_DIR="$(dirname "$BOT_FILE")"
-cd "$NEW_DIR"
-chmod +x apply_update.sh
-./apply_update.sh "$HOME/telegram_ai_bot_v250"
-```
+## دستورات مدیریت
 
-اسکریپت فقط فایل تنظیمات .env و پایگاه‌های داده SQLite را از پوشه قدیمی به پوشه نسخه جدید کپی می‌کند؛ فایل‌های قبلی را حذف نمی‌کند و سپس وابستگی‌ها را نصب و ربات را اجرا می‌کند.
+| دستور | عملکرد |
+|---|---|
+| `drnai` یا `drnai update` | دریافت آخرین انتشار، تست و اجرای هر دو سرویس |
+| `drnai start` | اجرای Bot و Backend نصب‌شده |
+| `drnai stop` | توقف هر دو سرویس |
+| `drnai restart` | راه‌اندازی مجدد هر دو سرویس |
+| `drnai status` | نمایش وضعیت و سلامت Backend |
+| `drnai logs` | نمایش لاگ هر دو سرویس |
+| `drnai logs bot` | لاگ ربات |
+| `drnai logs backend` | لاگ Backend |
+| `drnai rollback` | بازگشت به انتشار قبلی |
 
-## بررسی نسخه و تست
+## اجزا
 
-```bash
-python -c "import bot; print(bot.BOT_VERSION)"
-python -m unittest discover -s tests -v
-```
+- **Telegram Bot:** پردازش پیام‌ها و دستورات تلگرام.
+- **AI Core:** موتور هوش مصنوعی فعلی که در `bot.py` ادغام شده است.
+- **Backend:** سرویس FastAPI محلی روی `127.0.0.1:8765` (قابل تغییر با `DRNAI_API_PORT`).
+- هر دو سرویس از یک فایل `.env` و یک مقدار `DB_PATH` استفاده می‌کنند.
+- لاگ‌ها در `~/DrnAI/logs/` و نسخه‌ها در `~/DrnAI/releases/` نگهداری می‌شوند.
 
-نسخه مورد انتظار: 4.1.34.
+## نکات ایمنی
 
-## نکات مهم
-
-- فایل .env محرمانه است؛ آن را در GitHub بارگذاری نکن.
-- برای جلوگیری از خراب‌شدن SQLite، پیش از انتقال ربات قدیمی را متوقف کن.
-- نسخه قبلی دست‌نخورده باقی می‌ماند و در صورت نیاز می‌توانی به پوشه قبلی برگردی.
-- ربات برای اجرا به متغیرهای محیطی و کلیدهای API معتبر موجود در .env نیاز دارد.
-- اجرای API محلی اندروید جدا از اجرای ربات تلگرام است.
+- بار اول، ربات قدیمی را با `Ctrl+C` متوقف کن تا دو نمونه با یک Telegram token اجرا نشوند.
+- فایل `.env` محرمانه است و نباید در GitHub قرار بگیرد.
+- Backend فقط روی `127.0.0.1` گوش می‌دهد.
+- اگر به‌روزرسانی یا تست شکست بخورد، نسخه فعال تغییر نمی‌کند.
+- Termux باید اجازه اجرای پس‌زمینه داشته باشد.
