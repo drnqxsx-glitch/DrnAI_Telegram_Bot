@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 import bot
 
-app = FastAPI(title="Drn AI Local API", version="0.1.0")
+app = FastAPI(title="Drn AI Local API", version="0.1.1")
 # Native Android client calls loopback only. No wildcard network exposure is needed.
 app.add_middleware(
     CORSMiddleware,
@@ -53,7 +53,7 @@ async def current_user(authorization: Optional[str] = Header(default=None)) -> i
 
 @app.get("/health")
 async def health():
-    return {"ok": True, "service": "Drn AI Local API", "version": "0.1.0", "bot_version": bot.BOT_VERSION}
+    return {"ok": True, "service": "Drn AI Local API", "version": "0.1.1", "bot_version": bot.BOT_VERSION}
 
 @app.post("/v1/auth/pair")
 async def pair(req: PairRequest):
@@ -92,7 +92,7 @@ async def me(uid: int = Depends(current_user)):
         "language": lang,
         "wallet_tokens": round(w["balance_tenths"] / 10, 1),
         "bot_version": bot.BOT_VERSION,
-        "app_api_version": "0.1.0",
+        "app_api_version": "0.1.1",
     }
 
 @app.get("/v1/wallet")
@@ -148,24 +148,17 @@ async def verify_invoice(invoice_id: int, uid: int = Depends(current_user)):
     )
     if not ok:
         return {"ok": False, "status": req["status"], "message": str(err)[:300]}
-    now_iso = utcnow().isoformat()
-    with bot.db() as c:
-        cur = c.execute(
-            "UPDATE payment_requests SET status='approved', reference=?, reviewed_at=? "
-            "WHERE id=? AND user_id=? AND status!='approved'",
-            (f"ZP:{ref_id}", now_iso, invoice_id, uid)
-        )
-        if cur.rowcount == 1:
-            tenths = int(req["tokens"]) * 10
-            c.execute("INSERT OR IGNORE INTO wallets(user_id) VALUES(?)", (uid,))
-            c.execute(
-                "UPDATE wallets SET balance_tenths=balance_tenths+?, purchased_tenths=purchased_tenths+? WHERE user_id=?",
-                (tenths, tenths, uid)
-            )
-            c.execute(
-                "INSERT INTO wallet_transactions(user_id,delta_tenths,kind,description,created_at) VALUES(?,?,?,?,?)",
-                (uid, tenths, "purchase", f"پرداخت خودکار اپلیکیشن #{invoice_id} (Ref:{ref_id})", now_iso)
-            )
+    credited = bot.credit_gateway_payment(invoice_id, ref_id)
+    if not credited:
+        with bot.db() as c:
+            latest = c.execute(
+                "SELECT status FROM payment_requests WHERE id=? AND user_id=?",
+                (invoice_id, uid),
+            ).fetchone()
+        if latest and latest["status"] == "approved":
+            return {"ok": True, "status": "approved", "tokens": int(req["tokens"])}
+        return {"ok": False, "status": latest["status"] if latest else "unknown",
+                "message": "فاکتور در این فاصله تغییر کرده است؛ وضعیت را دوباره بررسی کنید."}
     bot.grant_referral_on_first_approval(uid)
     return {"ok": True, "status": "approved", "tokens": int(req["tokens"]), "reference": str(ref_id)}
 
