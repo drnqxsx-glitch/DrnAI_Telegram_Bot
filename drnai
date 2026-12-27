@@ -156,6 +156,7 @@ PY
     done
     [[ -n "$env_source" ]] || die "فایل .env پیدا نشد؛ برای جلوگیری از ازدست‌رفتن تنظیمات متوقف شد."
     cp "$env_source" "$tmp/.env"
+    backup_database "$(command -v python)" "$tmp/.env"
     mkdir -p "$BASE/data"
     python - "$tmp/.env" "$env_source" "$BASE" <<'PY'
 import re,sys
@@ -171,8 +172,30 @@ if db_value:
     if not db.is_absolute(): db=(source_env.parent/db).resolve()
 else:
     db=source_env.parent/"bot_usage.sqlite3"
+data_dir=base/"data"
+data_dir.mkdir(parents=True,exist_ok=True)
+current_dir=base/"current"
+try:
+    if current_dir.exists() and db.resolve().is_relative_to(current_dir.resolve()):
+        persistent_db=data_dir/db.name
+        if db.exists() and persistent_db.exists():
+            raise SystemExit(f"Both legacy DB and persistent DB exist; refusing to overwrite: {persistent_db}")
+        if db.exists():
+            import sqlite3
+            src=sqlite3.connect(str(db))
+            dst=sqlite3.connect(str(persistent_db))
+            try:
+                src.backup(dst)
+                check=dst.execute("PRAGMA integrity_check").fetchone()[0]
+                if check!="ok": raise SystemExit("SQLite migration integrity check failed: "+str(check))
+            finally:
+                dst.close(); src.close()
+            print("Migrated database to persistent storage:",persistent_db)
+        db=persistent_db
+except AttributeError:
+    pass
 if not db.exists():
-    db=base/"data"/"bot_usage.sqlite3"
+    db=data_dir/db.name
 db.parent.mkdir(parents=True,exist_ok=True)
 out=[]; replaced=False
 for line in lines:
@@ -183,7 +206,6 @@ if not replaced: out.append("DB_PATH="+str(db))
 env_file.write_text("\n".join(out)+"\n")
 print("Persistent database:",db)
 PY
-    backup_database "$(command -v python)" "$tmp/.env"
     rm -rf "$tmp/source/$version"
     mv "$src" "$tmp/package"
     cp "$tmp/.env" "$tmp/package/.env"
