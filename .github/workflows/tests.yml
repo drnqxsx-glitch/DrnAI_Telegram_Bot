@@ -2,7 +2,7 @@ name: Python tests
 
 on:
   push:
-    branches: [main, fix/payment-quota-horde-atomicity]
+    branches: [main, fix/payment-quota-horde-atomicity, 'release/**']
   pull_request:
     branches: [main]
 
