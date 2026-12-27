@@ -194,6 +194,9 @@ PY
     (cd "$tmp/package" && "$tmp/package/.venv/bin/python" -m unittest discover -s tests -v)
     rm -rf "$dest"
     mv "$tmp/package" "$dest"
+    cp "$dest/drnai" "$HOME/bin/drnai.new"
+    chmod +x "$HOME/bin/drnai.new"
+    mv -f "$HOME/bin/drnai.new" "$HOME/bin/drnai"
     cp "$ENV_FILE" "$BASE/.env" 2>/dev/null || true
     cp "$dest/.env" "$ENV_FILE"
     say "نسخه $version نصب و تست شد."
