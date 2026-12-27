@@ -69,12 +69,11 @@ class Core(unittest.TestCase):
         self.assertEqual(bot.free_usage_count(8, "image"), 0)
 
 
-    def test_legacy_wallet_route_shows_subscription_only(self):
+    def test_wallet_route_shows_drntoken_balance(self):
         text = bot.wallet_text(99, "fa")
-        self.assertIn("اشتراک VIP", text)
-        self.assertNotIn("توکن به کیف", text)
-        self.assertNotIn("موجودی", text)
-        self.assertNotIn("کیف پول", text)
+        self.assertIn("کیف پول توکن Drn", text)
+        self.assertIn("موجودی", text)
+        self.assertIn("هزینه مدل", text)
 
 
     def test_batch_image_ids_are_normalized_for_sync_generation(self):
