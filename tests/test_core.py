@@ -95,5 +95,16 @@ class Core(unittest.TestCase):
         bot.admin_session_start(7)
         self.assertTrue(bot.admin_session_active(7))
 
+class SharedCoreIntegration(unittest.TestCase):
+    def test_bot_entrypoint_uses_shared_core(self):
+        self.assertTrue(bot.__file__.replace("\\", "/").endswith("android_backend/shared_core.py"))
+        self.assertEqual(bot.BOT_VERSION, "4.1.39")
+        self.assertEqual(bot.BOT_RELEASE_VERSION, "4.1.36")
+
+    def test_subscription_prices_match_android_428_baseline(self):
+        self.assertEqual(bot.SUBSCRIPTION_PRICES_TOMAN, {
+            "go": 99_000, "plus": 299_000, "pro": 599_000, "max": 999_000
+        })
+
 if __name__ == "__main__":
     unittest.main()
