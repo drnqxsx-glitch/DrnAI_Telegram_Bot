@@ -10,7 +10,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 import bot
 
-app = FastAPI(title="Drn AI Local API", version="0.1.1")
+app = FastAPI(title="Drn AI Local API", version="0.1.2")
 # Native Android client calls loopback only. No wildcard network exposure is needed.
 app.add_middleware(
     CORSMiddleware,
