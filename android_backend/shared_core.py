@@ -596,6 +596,9 @@ def init_db():
             provider TEXT PRIMARY KEY, remaining_requests TEXT, remaining_tokens TEXT,
             captured_at TEXT NOT NULL
         )""")
+        c.execute("""CREATE TABLE IF NOT EXISTS kaya_model_locks (
+            model TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at REAL NOT NULL
+        )""")
         c.execute("""CREATE TABLE IF NOT EXISTS wallets (
             user_id INTEGER PRIMARY KEY, balance_tenths INTEGER NOT NULL DEFAULT 0,
             purchased_tenths INTEGER NOT NULL DEFAULT 0, spent_tenths INTEGER NOT NULL DEFAULT 0,
@@ -2837,21 +2840,64 @@ async def resolve_kaya_charge(user_id, model, usage, started_at, response_id=Non
     return None, "none", f"no_authoritative_cost; {LAST_SITE_DEBUG}"
 
 
-class _LazyLock:
-    def __init__(self): self._l = None
-    def _get(self):
-        if self._l is None: self._l = asyncio.Lock()
-        return self._l
-    async def acquire(self): return await self._get().acquire()
-    def release(self): self._get().release()
-    async def __aenter__(self): await self.acquire()
-    async def __aexit__(self, *a): self.release()
+class _KayaDBLock:
+    """Cross-process model lock backed by the shared SQLite database."""
 
-_KAYA_LOCKS = {}
+    TTL_SECONDS = 900
+    WAIT_SECONDS = 180
+
+    def __init__(self, model: str):
+        self.model = str(model or "").strip()
+        self.owner = secrets.token_urlsafe(18)
+        self._renew_task = None
+
+    async def __aenter__(self):
+        if not self.model:
+            raise ValueError("A model name is required for KayaAI billing lock")
+        deadline = time.monotonic() + self.WAIT_SECONDS
+        while True:
+            now = time.time()
+            with db() as c:
+                c.execute("DELETE FROM kaya_model_locks WHERE expires_at<=?", (now,))
+                cur = c.execute(
+                    "INSERT OR IGNORE INTO kaya_model_locks(model,owner,expires_at) VALUES(?,?,?)",
+                    (self.model, self.owner, now + self.TTL_SECONDS),
+                )
+            if cur.rowcount == 1:
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f"Timed out waiting for shared KayaAI model lock: {self.model}")
+            await asyncio.sleep(0.25)
+        self._renew_task = asyncio.create_task(self._renew())
+        return self
+
+    async def _renew(self):
+        while True:
+            await asyncio.sleep(30)
+            with db() as c:
+                cur = c.execute(
+                    "UPDATE kaya_model_locks SET expires_at=? WHERE model=? AND owner=?",
+                    (time.time() + self.TTL_SECONDS, self.model, self.owner),
+                )
+            if cur.rowcount != 1:
+                return
+
+    async def __aexit__(self, exc_type, exc, tb):
+        if self._renew_task:
+            self._renew_task.cancel()
+            try:
+                await self._renew_task
+            except asyncio.CancelledError:
+                pass
+        with db() as c:
+            c.execute("DELETE FROM kaya_model_locks WHERE model=? AND owner=?",
+                      (self.model, self.owner))
+        return False
+
 
 def kaya_lock(model):
-    # Usage rows are matched by model name, so only same-model requests must queue.
-    return _KAYA_LOCKS.setdefault(str(model), _LazyLock())
+    # Model-level locks are shared by Telegram and Backend processes via SQLite.
+    return _KayaDBLock(str(model or ""))
 
 async def kaya_account_total_used():
     if not KAYA_API_KEY:
