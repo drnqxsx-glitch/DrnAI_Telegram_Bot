@@ -4377,7 +4377,13 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             await context.application.bot.send_message(
                 chat_id=ADMIN_ID,
-                text=(f"<b>اعلام 💳 پرداخت جدید</b>\nکاربر: <code>{req['user_id']}</code>\nدرخواست: #{request_id}\nمحصول: {('اشتراک '+req['plan'].upper()+' · ۳۰ روز + '+f"{int(req['wallet_tenths'] or subscription_grant_tenths(req['plan']))/10:,.1f} توکن") if req['plan'] in ('go','plus','pro','max') else str(req['tokens'])+' توکن'}\nمبلغ: <b>{req['amount_rial']:,} ریال</b>\nشماره پیگیری دریافت نمی‌شود؛ واریز را در گردش حساب بررسی کن."),
+                text=(
+                    "<b>اعلام 💳 پرداخت جدید</b>\n"
+                    + f"کاربر: <code>{req['user_id']}</code>\nدرخواست: #{request_id}\nمحصول: "
+                    + (f"اشتراک {req['plan'].upper()} · ۳۰ روز + {int(req['wallet_tenths'] or subscription_grant_tenths(req['plan'])) / 10:,.1f} توکن"
+                       if req["plan"] in ("go", "plus", "pro", "max") else f"{req['tokens']} توکن")
+                    + f"\nمبلغ: <b>{req['amount_rial']:,} ریال</b>\nشماره پیگیری دریافت نمی‌شود؛ واریز را در گردش حساب بررسی کن."
+                ),
                 parse_mode="HTML",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("تأیید ✅ و شارژ", callback_data=f"payment:approve:{request_id}"), InlineKeyboardButton("رد ❌", callback_data=f"payment:reject:{request_id}")]])
             )
