@@ -27,7 +27,6 @@ done
 shopt -u nullglob
 
 cd "$NEW_DIR"
-python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 echo "Drn AI v4.1.34 آماده اجراست."
 exec python bot.py
