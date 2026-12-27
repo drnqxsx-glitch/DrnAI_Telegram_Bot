@@ -1,0 +1,236 @@
+#!/data/data/com.termux/files/usr/bin/bash
+set -Eeuo pipefail
+
+REPO="drnqxsx-glitch/DrnAI_Telegram_Bot"
+BASE="$HOME/DrnAI"
+RELEASES="$BASE/releases"
+CURRENT="$BASE/current"
+LOGS="$BASE/logs"
+BACKUPS="$BASE/backups"
+ENV_FILE="$BASE/.env"
+LOCK="$BASE/.update-lock"
+API_PORT="${DRNAI_API_PORT:-8765}"
+mkdir -p "$BASE" "$RELEASES" "$LOGS" "$BACKUPS"
+
+say(){ printf '\n[DrnAI] %s\n' "$*"; }
+die(){ printf '\n[DrnAI][ERROR] %s\n' "$*" >&2; exit 1; }
+alive(){ [[ -n "${1:-}" && -d "/proc/$1" ]]; }
+read_pid(){ [[ -f "$1" ]] && cat "$1" || true; }
+
+stop_one(){
+  local pidfile="$1" name="$2" pid
+  pid="$(read_pid "$pidfile")"
+  if alive "$pid"; then
+    say "توقف $name (PID $pid)"
+    kill "$pid" 2>/dev/null || true
+    for _ in {1..20}; do alive "$pid" || break; sleep 0.5; done
+    if alive "$pid"; then kill -9 "$pid" 2>/dev/null || true; fi
+  fi
+  rm -f "$pidfile"
+}
+stop_all(){
+  stop_one "$BASE/bot.pid" "Telegram Bot"
+  stop_one "$BASE/api.pid" "Backend API"
+}
+status(){
+  local bp ap
+  bp="$(read_pid "$BASE/bot.pid")"; ap="$(read_pid "$BASE/api.pid")"
+  if alive "$bp"; then echo "Telegram Bot: RUNNING (PID $bp)"; else echo "Telegram Bot: STOPPED"; fi
+  if alive "$ap"; then echo "Backend API: RUNNING (PID $ap)"; else echo "Backend API: STOPPED"; fi
+  if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 "http://127.0.0.1:$API_PORT/openapi.json" >/dev/null 2>&1; then
+    echo "Backend health: OK (127.0.0.1:$API_PORT)"
+  else
+    echo "Backend health: NOT READY"
+  fi
+  if [[ -L "$CURRENT" ]]; then echo "Version: $(basename "$(readlink -f "$CURRENT")")"; fi
+}
+start_all(){
+  [[ -L "$CURRENT" && -f "$CURRENT/bot.py" ]] || die "نسخه نصب‌شده پیدا نشد؛ دستور drnai update را اجرا کن."
+  [[ -f "$ENV_FILE" ]] || die "فایل تنظیمات $ENV_FILE پیدا نشد."
+  local dir="$CURRENT" py
+  py="$dir/.venv/bin/python"
+  [[ -x "$py" ]] || die "محیط Python نسخه نصب‌شده موجود نیست."
+  mkdir -p "$LOGS"
+  if alive "$(read_pid "$BASE/bot.pid")" || alive "$(read_pid "$BASE/api.pid")"; then
+    say "حداقل یکی از سرویس‌ها در حال اجراست؛ برای جلوگیری از اجرای تکراری، ابتدا drnai stop اجرا کن."
+    status
+    return 1
+  fi
+  cd "$dir"
+  say "راه‌اندازی Backend..."
+  nohup "$py" -m uvicorn android_backend.api_server:app --host 127.0.0.1 --port "$API_PORT" >>"$LOGS/backend.log" 2>&1 </dev/null &
+  echo "$!" > "$BASE/api.pid"
+  sleep 2
+  if ! alive "$(read_pid "$BASE/api.pid")"; then
+    rm -f "$BASE/api.pid"
+    tail -n 40 "$LOGS/backend.log" || true
+    die "Backend اجرا نشد؛ لاگ: $LOGS/backend.log"
+  fi
+  say "راه‌اندازی Telegram Bot همراه AI Core..."
+  nohup "$py" "$dir/bot.py" >>"$LOGS/bot.log" 2>&1 </dev/null &
+  echo "$!" > "$BASE/bot.pid"
+  sleep 2
+  if ! alive "$(read_pid "$BASE/bot.pid")"; then
+    stop_one "$BASE/api.pid" "Backend API"
+    rm -f "$BASE/bot.pid"
+    tail -n 50 "$LOGS/bot.log" || true
+    die "ربات اجرا نشد؛ لاگ: $LOGS/bot.log"
+  fi
+  say "هر دو سرویس راه‌اندازی شدند."
+  status
+}
+backup_database(){
+  "$1" - "$ENV_FILE" "$BASE" <<'PY'
+import os, re, sys, sqlite3
+from pathlib import Path
+env_path, base = map(Path, sys.argv[1:])
+db = None
+for line in env_path.read_text().splitlines():
+    m = re.match(r'^\s*DB_PATH\s*=\s*(.*?)\s*$', line)
+    if m:
+        db = m.group(1).strip().strip('"').strip("'")
+        break
+if not db:
+    db = str(base / "data" / "bot_usage.sqlite3")
+p = Path(db).expanduser()
+if not p.is_absolute():
+    p = (base / "data" / p).resolve()
+if not p.exists():
+    print("Database backup: no existing DB found; a new DB will be created.")
+    sys.exit(0)
+backup_dir = base / "backups"
+backup_dir.mkdir(parents=True, exist_ok=True)
+target = backup_dir / ("pre_update_" + __import__("datetime").datetime.now().strftime("%Y%m%d_%H%M%S") + ".sqlite3")
+src = sqlite3.connect(str(p))
+dst = sqlite3.connect(str(target))
+try:
+    src.backup(dst)
+    result = dst.execute("PRAGMA integrity_check").fetchone()[0]
+    if result != "ok":
+        raise SystemExit("SQLite integrity check failed: " + str(result))
+finally:
+    dst.close()
+    src.close()
+print("Database backup:", target)
+PY
+}
+install_update(){
+  command -v curl >/dev/null || die "curl نصب نیست؛ pkg install curl"
+  command -v unzip >/dev/null || die "unzip نصب نیست؛ pkg install unzip"
+  command -v python >/dev/null || die "Python نصب نیست؛ pkg install python"
+  mkdir "$LOCK" 2>/dev/null || die "فرایند به‌روزرسانی دیگری در حال اجراست."
+  trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+  local tmp branches branch version src dest env_source
+  tmp="$(mktemp -d "$BASE/.build.XXXXXX")"
+  trap 'rm -rf "$tmp"; rmdir "$LOCK" 2>/dev/null || true' EXIT
+  say "بررسی آخرین شاخه انتشار در GitHub..."
+  branches="$tmp/branches.json"
+  curl -fsSL --retry 3 "https://api.github.com/repos/$REPO/branches?per_page=100" -o "$branches"
+  branch="$(python - "$branches" <<'PY'
+import json,re,sys
+items=json.load(open(sys.argv[1], encoding="utf-8"))
+found=[]
+for item in items:
+    name=item.get("name","")
+    m=re.fullmatch(r"release/(\d+)\.(\d+)\.(\d+)", name)
+    if m: found.append((tuple(map(int,m.groups())),name))
+if not found: raise SystemExit("هیچ شاخه release/x.y.z پیدا نشد.")
+print(max(found)[1])
+PY
+)" || die "انتخاب شاخه انتشار ناموفق بود."
+  version="${branch#release/}"
+  dest="$RELEASES/$version"
+  say "آخرین نسخه: $version"
+  if [[ -f "$dest/bot.py" && -x "$dest/.venv/bin/python" ]]; then
+    say "این نسخه از قبل دریافت و آماده شده است."
+  else
+    stop_all
+    curl -fL --retry 3 "https://codeload.github.com/$REPO/zip/refs/heads/$branch" -o "$tmp/source.zip"
+    mkdir "$tmp/source"
+    unzip -q "$tmp/source.zip" -d "$tmp/source"
+    src="$(find "$tmp/source" -mindepth 1 -maxdepth 1 -type d | head -n 1)"
+    [[ -f "$src/bot.py" && -f "$src/requirements.txt" && -f "$src/android_backend/api_server.py" ]] || die "سورس Bot یا Backend ناقص است."
+    env_source=""
+    for f in "$ENV_FILE" "$CURRENT/.env" "$HOME/telegram_ai_bot_v250/.env" "$HOME/DrnAI_update_4.1.34/DrnAI_Telegram_Bot-release-4.1.34/.env"; do
+      if [[ -f "$f" ]]; then env_source="$f"; break; fi
+    done
+    [[ -n "$env_source" ]] || die "فایل .env پیدا نشد؛ برای جلوگیری از ازدست‌رفتن تنظیمات متوقف شد."
+    cp "$env_source" "$tmp/.env"
+    mkdir -p "$BASE/data"
+    python - "$tmp/.env" "$env_source" "$BASE" <<'PY'
+import re,sys
+from pathlib import Path
+env_file, source_env, base = map(Path,sys.argv[1:])
+lines=env_file.read_text().splitlines()
+db_value=None
+for line in lines:
+    m=re.match(r'^\s*DB_PATH\s*=\s*(.*?)\s*$',line)
+    if m: db_value=m.group(1).strip().strip('"').strip("'"); break
+if db_value:
+    db=Path(db_value).expanduser()
+    if not db.is_absolute(): db=(source_env.parent/db).resolve()
+else:
+    db=source_env.parent/"bot_usage.sqlite3"
+if not db.exists():
+    db=base/"data"/"bot_usage.sqlite3"
+db.parent.mkdir(parents=True,exist_ok=True)
+out=[]; replaced=False
+for line in lines:
+    if re.match(r'^\s*DB_PATH\s*=',line):
+        if not replaced: out.append("DB_PATH="+str(db)); replaced=True
+    else: out.append(line)
+if not replaced: out.append("DB_PATH="+str(db))
+env_file.write_text("\n".join(out)+"\n")
+print("Persistent database:",db)
+PY
+    backup_database "$(command -v python)"
+    rm -rf "$tmp/source/$version"
+    mv "$src" "$tmp/package"
+    cp "$tmp/.env" "$tmp/package/.env"
+    python -m venv "$tmp/package/.venv"
+    "$tmp/package/.venv/bin/python" -m pip install --upgrade pip
+    "$tmp/package/.venv/bin/python" -m pip install -r "$tmp/package/requirements.txt"
+    (cd "$tmp/package" && "$tmp/package/.venv/bin/python" -m py_compile bot.py android_backend/api_server.py)
+    (cd "$tmp/package" && "$tmp/package/.venv/bin/python" -m unittest discover -s tests -v)
+    rm -rf "$dest"
+    mv "$tmp/package" "$dest"
+    cp "$ENV_FILE" "$BASE/.env" 2>/dev/null || true
+    cp "$dest/.env" "$ENV_FILE"
+    say "نسخه $version نصب و تست شد."
+  fi
+  if [[ -L "$CURRENT" ]]; then
+    local old
+    old="$(readlink -f "$CURRENT")"
+    [[ -n "$old" && "$old" != "$dest" ]] && ln -sfn "$old" "$BASE/previous"
+  fi
+  ln -sfn "$dest" "$BASE/current.new"
+  mv -f "$BASE/current.new" "$CURRENT"
+  trap - EXIT
+  rm -rf "$tmp"
+  rmdir "$LOCK" 2>/dev/null || true
+  say "نسخه فعال: $version"
+}
+case "${1:-update}" in
+  update)
+    stop_all
+    install_update
+    start_all
+    ;;
+  start) start_all ;;
+  stop) stop_all; say "سرویس‌ها متوقف شدند." ;;
+  restart) stop_all; start_all ;;
+  status) status ;;
+  logs)
+    if [[ "${2:-all}" == "bot" ]]; then tail -n 100 -f "$LOGS/bot.log"
+    elif [[ "${2:-all}" == "backend" ]]; then tail -n 100 -f "$LOGS/backend.log"
+    else tail -n 100 -f "$LOGS/bot.log" "$LOGS/backend.log"; fi
+    ;;
+  rollback)
+    [[ -L "$BASE/previous" ]] || die "نسخه قبلی برای بازگشت وجود ندارد."
+    stop_all
+    ln -sfn "$(readlink -f "$BASE/previous")" "$BASE/current.new"
+    mv -f "$BASE/current.new" "$CURRENT"
+    start_all
+    ;;
+  *) echo "استفاده: drnai [update|start|stop|restart|status|logs [bot|backend]|rollback]"; exit 2 ;;
+esac
