@@ -8,7 +8,7 @@
 | Backend API | 5.3.4 |
 | Backend Core | 4.1.39 |
 
-API در `api_server.py` نسخه 5.3.4 را اعلام می‌کند و هسته از `backend_v5/core/drn_core.py` بارگذاری می‌شود. مقدار `BOT_VERSION` در فایل هسته 4.1.39 است.
+API در `api_server.py` نسخه 5.3.4 را اعلام می‌کند و هسته از `android_backend/shared_core.py` بارگذاری می‌شود. مقدار `BOT_VERSION` در فایل هسته 4.1.39 است.
 
 ## قیمت اشتراک‌های ۳۰ روزه
 
