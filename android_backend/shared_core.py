@@ -391,27 +391,33 @@ def _zarinpal_endpoints():
     )
 
 def credit_gateway_payment(req_id: int, ref_id: str) -> bool:
-    """Mark an invoice approved and credit the wallet, exactly once."""
+    """Approve an invoice and apply its entitlement in one SQLite transaction."""
     now = datetime.now(timezone.utc).isoformat()
     with db() as c:
-        req = c.execute("SELECT user_id, tokens, COALESCE(plan,'') AS plan, COALESCE(wallet_tenths,0) AS wallet_tenths FROM payment_requests WHERE id=?", (req_id,)).fetchone()
-        cur = c.execute("UPDATE payment_requests SET status='approved', reference=?, reviewed_at=? WHERE id=? AND status!='approved'",
-                        (f"ZP:{ref_id}", now, req_id))
-        if not req or cur.rowcount != 1:
+        req = c.execute(
+            "SELECT user_id,tokens,COALESCE(plan,'') AS plan,COALESCE(wallet_tenths,0) AS wallet_tenths "
+            "FROM payment_requests WHERE id=?", (int(req_id),)
+        ).fetchone()
+        if not req or str(req["plan"] or "") not in ("", "wallet", "go", "plus", "pro", "max"):
+            return False
+        cur = c.execute(
+            "UPDATE payment_requests SET status='approved',reference=?,reviewed_at=? "
+            "WHERE id=? AND status IN ('awaiting_payment','awaiting_reference','review','expired','cancelled')",
+            (f"ZP:{ref_id}", now, int(req_id)),
+        )
+        if cur.rowcount != 1:
             return False
         uid = int(req["user_id"])
         if req["plan"] in ("go", "plus", "pro", "max"):
-            # Subscription activation is handled after the transaction below.
-            pass
+            credit_subscription_purchase(uid, req["plan"], int(req_id), now,
+                                         wallet_tenths=req["wallet_tenths"], connection=c)
         else:
             tenths = int(req["tokens"]) * 10
             c.execute("INSERT OR IGNORE INTO wallets(user_id) VALUES(?)", (uid,))
-            c.execute("UPDATE wallets SET balance_tenths=balance_tenths+?, purchased_tenths=purchased_tenths+? WHERE user_id=?",
+            c.execute("UPDATE wallets SET balance_tenths=balance_tenths+?,purchased_tenths=purchased_tenths+? WHERE user_id=?",
                       (tenths, tenths, uid))
             c.execute("INSERT INTO wallet_transactions(user_id,delta_tenths,kind,description,created_at) VALUES(?,?,?,?,?)",
                       (uid, tenths, "purchase", f"پرداخت خودکار #{req_id} (Ref:{ref_id})", now))
-    if req["plan"] in ("go", "plus", "pro", "max"):
-        credit_subscription_purchase(uid, req["plan"], req_id, now, wallet_tenths=req["wallet_tenths"])
     return True
 
 async def auto_verify_payments(app):
@@ -581,6 +587,11 @@ def init_db():
             job_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, chat_id INTEGER NOT NULL,
             model TEXT, prompt TEXT, created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending'
         )""")
+        horde_cols = {r[1] for r in c.execute("PRAGMA table_info(horde_jobs)").fetchall()}
+        for col, definition in (("quota_plan", "TEXT"), ("quota_day", "TEXT"),
+                                ("quota_refunded", "INTEGER NOT NULL DEFAULT 0")):
+            if col not in horde_cols:
+                c.execute(f"ALTER TABLE horde_jobs ADD COLUMN {col} {definition}")
         c.execute("""CREATE TABLE IF NOT EXISTS quota_snapshots (
             provider TEXT PRIMARY KEY, remaining_requests TEXT, remaining_tokens TEXT,
             captured_at TEXT NOT NULL
@@ -1943,21 +1954,31 @@ def model_usage_summary(user_id):
             GROUP BY provider, model ORDER BY ok DESC, n DESC LIMIT 12""", (user_id,)).fetchall()
 
 def save_horde_job(job_id, user_id, chat_id, model, prompt):
+    plan = current_subscription_plan(int(user_id))
+    quota_plan = plan if plan in ("go", "plus", "pro", "max") else None
+    quota_day = tehran_day() if quota_plan else None
     with db() as c:
-        c.execute("""INSERT OR REPLACE INTO horde_jobs
-            (job_id,user_id,chat_id,model,prompt,created_at,status)
-            VALUES(?,?,?,?,?,?, 'pending')""",
-            (job_id, user_id, chat_id, model or '', prompt[:500], datetime.now(timezone.utc).isoformat()))
+        c.execute("""INSERT INTO horde_jobs
+            (job_id,user_id,chat_id,model,prompt,created_at,status,quota_plan,quota_day,quota_refunded)
+            VALUES(?,?,?,?,?,?, 'pending',?,?,0)
+            ON CONFLICT(job_id) DO NOTHING""",
+            (job_id, user_id, chat_id, model or '', prompt[:500],
+             datetime.now(timezone.utc).isoformat(), quota_plan, quota_day))
 
 def pending_horde_jobs(user_id):
     with db() as c:
         return c.execute("SELECT * FROM horde_jobs WHERE user_id=? AND status='pending' ORDER BY created_at", (user_id,)).fetchall()
 
 def finish_horde_job(job_id, status, detail=''):
+    if status not in ("ok", "error", "pending", "delivering"):
+        raise ValueError("Invalid Horde job status")
     with db() as c:
-        c.execute("UPDATE horde_jobs SET status=? WHERE job_id=?", (status, job_id))
-        c.execute("UPDATE usage SET status=?, detail=? WHERE provider='horde' AND kind='image' AND detail=?",
-                  (status, (detail or f'job={job_id}')[:1000], f'job={job_id}'))
+        cur = c.execute("UPDATE horde_jobs SET status=? WHERE job_id=? AND status NOT IN ('ok','error')",
+                        (status, job_id))
+        if cur.rowcount == 1:
+            c.execute("UPDATE usage SET status=?,detail=? WHERE provider='horde' AND kind='image' AND detail=?",
+                      (status, (detail or f'job={job_id}')[:1000], f'job={job_id}'))
+        return cur.rowcount == 1
 
 def save_quota_snapshot(provider, remaining_requests, remaining_tokens):
     with db() as c:
@@ -3193,27 +3214,27 @@ def reserve_subscription_quota(user_id: int, kind: str) -> tuple[bool, int, int]
             return False, limit, 0
     return True, limit, max(0, limit - used - 1)
 
-def release_subscription_quota(user_id: int, kind: str):
-    if current_subscription_plan(user_id) == "free" or int(user_id) == ADMIN_ID:
-        return
-    if kind not in ("text", "image", "image_analysis"):
+def release_subscription_quota(user_id: int, kind: str, reservation_day=None):
+    """Release quota on the original reservation day, including after a plan change."""
+    if int(user_id) == ADMIN_ID or kind not in ("text", "image", "image_analysis"):
         return
     col = "text_count" if kind == "text" else ("image_count" if kind == "image" else "image_analysis_count")
+    day = str(reservation_day or tehran_day())
     with db() as c:
         c.execute(
             f"UPDATE subscription_daily_usage SET {col}=MAX(0,{col}-1) WHERE user_id=? AND day=?",
-            (int(user_id), tehran_day()),
+            (int(user_id), day),
         )
 
-
-def subscription_set_plan(user_id: int, plan: str, days=30, preserve_expiry=False):
+def subscription_set_plan(user_id: int, plan: str, days=30, preserve_expiry=False, _connection=None):
     if plan not in ("go", "plus", "pro", "max"):
         raise ValueError("Invalid subscription plan")
 
     now = datetime.now(timezone.utc)
     now_value = now.isoformat()
 
-    with db() as c:
+    from contextlib import nullcontext
+    with (nullcontext(_connection) if _connection is not None else db()) as c:
         row = c.execute(
             "SELECT plan, starts_at, expires_at FROM subscriptions WHERE user_id=?",
             (int(user_id),)
@@ -3267,8 +3288,6 @@ def subscription_set_plan(user_id: int, plan: str, days=30, preserve_expiry=Fals
             )
         )
 
-
-
 def subscription_grant_tenths(plan: str) -> int:
     """Convert the fixed subscription price into wallet tenths; MAX gets 25% extra."""
     if plan not in SUBSCRIPTION_PRICES_TOMAN:
@@ -3277,7 +3296,7 @@ def subscription_grant_tenths(plan: str) -> int:
     return toman_to_wallet_tenths(Decimal(SUBSCRIPTION_PRICES_TOMAN[plan]) * multiplier)
 
 
-def credit_subscription_purchase(user_id: int, plan: str, payment_id: int, created_at=None, wallet_tenths=None) -> int:
+def credit_subscription_purchase(user_id: int, plan: str, payment_id: int, created_at=None, wallet_tenths=None, connection=None) -> int:
     """Idempotently credit the exact token amount recorded on the invoice, then activate the tier."""
     # Freeze the grant at invoice creation: changing TOKEN_PRICE_RIAL later must not
     # alter a customer's paid entitlement. Legacy invoices with zero snapshot fall back safely.
@@ -3285,7 +3304,8 @@ def credit_subscription_purchase(user_id: int, plan: str, payment_id: int, creat
     if tenths <= 0:
         tenths = subscription_grant_tenths(plan)
     now = created_at or datetime.now(timezone.utc).isoformat()
-    with db() as c:
+    from contextlib import nullcontext
+    with (nullcontext(connection) if connection is not None else db()) as c:
         cur = c.execute("INSERT OR IGNORE INTO subscription_grants(payment_id,user_id,plan,wallet_tenths,created_at) VALUES(?,?,?,?,?)",
                         (int(payment_id), int(user_id), plan, int(tenths), now))
         if cur.rowcount == 1:
@@ -3294,10 +3314,9 @@ def credit_subscription_purchase(user_id: int, plan: str, payment_id: int, creat
                       (int(tenths), int(tenths), int(user_id)))
             c.execute("INSERT INTO wallet_transactions(user_id,delta_tenths,kind,description,created_at) VALUES(?,?,?,?,?)",
                       (int(user_id), int(tenths), "subscription", f"اعتبار اشتراک {plan.upper()} · فاکتور #{int(payment_id)}", now))
-    # Activation is safe to repeat; token credit is guarded by subscription_grants.
-    subscription_set_plan(int(user_id), plan, SUBSCRIPTION_DAYS)
+        # Grant, wallet ledger, and plan activation share the invoice transaction.
+        subscription_set_plan(int(user_id), plan, SUBSCRIPTION_DAYS, _connection=c)
     return int(tenths)
-
 
 def subscription_web_search_enabled(user_id: int) -> bool:
     if current_subscription_plan(user_id) not in ("plus", "pro", "max"):
@@ -5790,15 +5809,31 @@ def release_horde_job(job_id):
         c.execute("UPDATE horde_jobs SET status='pending' WHERE job_id=? AND status='delivering'", (job_id,))
 
 def fail_horde_job(job, detail):
-    """Close a failed job and give today's free quota back."""
-    finish_horde_job(job["job_id"], "error", detail)
-    created = datetime.fromisoformat(job["created_at"]) + timedelta(hours=3, minutes=30)
+    """Fail a queued job and refund its original quota exactly once."""
+    job_id = str(job["job_id"])
     with db() as c:
-        # Refund the quota against the same Tehran calendar day on which
-        # the image request was created. Do not compare it with today's date:
-        # delayed failures must still refund the original reservation.
-        c.execute("UPDATE free_usage SET count=MAX(0,count-1) WHERE user_id=? AND day=? AND kind='image'",
-                  (job["user_id"], str(created.date())))
+        row = c.execute("SELECT user_id,created_at,quota_plan,quota_day,quota_refunded,status "
+                        "FROM horde_jobs WHERE job_id=?", (job_id,)).fetchone()
+        if not row or row["status"] in ("ok", "error"):
+            return False
+        cur = c.execute("UPDATE horde_jobs SET status='error',quota_refunded=1 "
+                        "WHERE job_id=? AND status NOT IN ('ok','error') AND quota_refunded=0", (job_id,))
+        if cur.rowcount != 1:
+            return False
+        c.execute("UPDATE usage SET status='error',detail=? WHERE provider='horde' AND kind='image' AND detail=?",
+                  ((detail or f"job={job_id}")[:1000], f"job={job_id}"))
+        if row["quota_plan"] in ("go", "plus", "pro", "max") and row["quota_day"]:
+            c.execute("UPDATE subscription_daily_usage SET image_count=MAX(0,image_count-1) WHERE user_id=? AND day=?",
+                      (int(row["user_id"]), str(row["quota_day"])))
+        else:
+            try:
+                created = datetime.fromisoformat(str(row["created_at"]).replace("Z", "+00:00"))
+                day = str((created + timedelta(hours=3, minutes=30)).date())
+                c.execute("UPDATE free_usage SET count=MAX(0,count-1) WHERE user_id=? AND day=? AND kind='image'",
+                          (int(row["user_id"]), day))
+            except (TypeError, ValueError):
+                pass
+    return True
 
 async def deliver_horde_jobs(app):
     with db() as c:
