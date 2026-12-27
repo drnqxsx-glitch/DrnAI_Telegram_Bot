@@ -88,7 +88,7 @@ load_dotenv()
 
 import logging
 import subprocess
-BOT_VERSION = "4.1.34"
+BOT_VERSION = "4.1.35"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
