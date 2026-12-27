@@ -2673,7 +2673,14 @@ async def image_generate(prompt: str, model: str = "", user_id=None, chat_id=Non
         deadline = time.monotonic() + HORDE_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             await asyncio.sleep(max(2, HORDE_POLL_SECONDS))
-            state = await horde_check_job(job_id)
+            try:
+                state = await horde_check_job(job_id)
+            except Exception as exc:
+                logging.getLogger("drn").warning("temporary Horde poll failure for %s: %s", job_id, exc)
+                raise HordePendingError(
+                    job_id,
+                    "ارتباط موقت با صف تصویر برقرار نشد؛ درخواست ثبت شده و در وضعیت انتظار باقی می‌ماند. با /jobs بررسی کن و دوباره درخواست نده.",
+                ) from exc
             if state["state"] == "faulted":
                 detail = state.get("detail", "علت نامشخص")
                 finish_horde_job(job_id, "error", detail)
