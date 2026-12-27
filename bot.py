@@ -2093,7 +2093,7 @@ KAYA_MAX_TEXT_IDS = KAYA_PRO_TEXT_IDS | KAYA_MAX_ONLY_TEXT_IDS
 KAYA_ALLOWED_MODEL_IDS = KAYA_MAX_TEXT_IDS
 
 def get_kaya_fixed_models(lang="fa", user_id=None):
-    """Return only the six explicitly approved subscription text models.
+    """Return only the eight explicitly approved subscription text models.
 
     The full provider catalog is synchronized separately for price discovery;
     catalog membership never grants visibility or entitlement.
