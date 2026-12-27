@@ -80,7 +80,7 @@ start_all(){
   status
 }
 backup_database(){
-  "$1" - "$ENV_FILE" "$BASE" <<'PY'
+  "$1" - "${2:-$ENV_FILE}" "$BASE" <<'PY'
 import os, re, sys, sqlite3
 from pathlib import Path
 env_path, base = map(Path, sys.argv[1:])
@@ -183,7 +183,7 @@ if not replaced: out.append("DB_PATH="+str(db))
 env_file.write_text("\n".join(out)+"\n")
 print("Persistent database:",db)
 PY
-    backup_database "$(command -v python)"
+    backup_database "$(command -v python)" "$tmp/.env"
     rm -rf "$tmp/source/$version"
     mv "$src" "$tmp/package"
     cp "$tmp/.env" "$tmp/package/.env"
@@ -197,6 +197,9 @@ PY
     cp "$ENV_FILE" "$BASE/.env" 2>/dev/null || true
     cp "$dest/.env" "$ENV_FILE"
     say "نسخه $version نصب و تست شد."
+  fi
+  if [[ -d "$CURRENT" && ! -L "$CURRENT" ]]; then
+    mv "$CURRENT" "$BASE/legacy_current_$(date +%Y%m%d_%H%M%S)"
   fi
   if [[ -L "$CURRENT" ]]; then
     local old
