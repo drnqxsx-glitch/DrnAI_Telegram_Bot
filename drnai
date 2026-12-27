@@ -37,7 +37,7 @@ status(){
   bp="$(read_pid "$BASE/bot.pid")"; ap="$(read_pid "$BASE/api.pid")"
   if alive "$bp"; then echo "Telegram Bot: RUNNING (PID $bp)"; else echo "Telegram Bot: STOPPED"; fi
   if alive "$ap"; then echo "Backend API: RUNNING (PID $ap)"; else echo "Backend API: STOPPED"; fi
-  if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 "http://127.0.0.1:$API_PORT/openapi.json" >/dev/null 2>&1; then
+  if command -v curl >/dev/null 2>&1 && curl -fsS --max-time 2 "http://127.0.0.1:$API_PORT/health" >/dev/null 2>&1; then
     echo "Backend health: OK (127.0.0.1:$API_PORT)"
   else
     echo "Backend health: NOT READY"
@@ -86,7 +86,20 @@ PY
     tail -n 40 "$LOGS/backend.log" || true
     die "Backend اجرا نشد؛ لاگ: $LOGS/backend.log"
   fi
-  say "راه‌اندازی Telegram Bot همراه AI Core..."
+  local api_ready=0
+  for _ in {1..30}; do
+    if curl -fsS --max-time 2 "http://127.0.0.1:$API_PORT/health" >/dev/null 2>&1; then
+      api_ready=1
+      break
+    fi
+    sleep 1
+  done
+  if [[ "$api_ready" -ne 1 ]]; then
+    stop_one "$BASE/api.pid" "Backend API"
+    tail -n 60 "$LOGS/backend.log" || true
+    die "Backend health check ناموفق بود؛ لاگ: $LOGS/backend.log"
+  fi
+  say "Backend API 5.3.4 آماده است؛ راه‌اندازی Telegram Bot همراه AI Core..."
   nohup "$py" "$dir/bot.py" >>"$LOGS/bot.log" 2>&1 </dev/null &
   echo "$!" > "$BASE/bot.pid"
   sleep 2
