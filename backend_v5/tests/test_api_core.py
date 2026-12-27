@@ -389,3 +389,26 @@ def test_plans_api_exposes_the_new_prices_and_existing_daily_quotas():
         assert plans[plan_id]["daily_text"] == text_limit
         assert plans[plan_id]["daily_image_analysis"] == analysis_limit
         assert plans[plan_id]["daily_image_generation"] == generation_limit
+
+
+def test_kaya_model_lock_serializes_independent_backend_requests():
+    async def scenario():
+        acquired = asyncio.Event()
+        async def waiter():
+            async with api.core.kaya_lock("test/shared-model-lock"):
+                acquired.set()
+        async with api.core.kaya_lock("test/shared-model-lock"):
+            task = asyncio.create_task(waiter())
+            await asyncio.sleep(0.15)
+            assert not acquired.is_set()
+        await asyncio.wait_for(task, timeout=2)
+        assert acquired.is_set()
+    asyncio.run(scenario())
+
+
+def test_backend_and_telegram_import_the_exact_same_core_module():
+    import bot
+    assert api.core is bot
+    assert api.core.BOT_VERSION == "4.1.39"
+    assert api.core.__file__.replace("\\\\", "/").endswith("android_backend/shared_core.py")
+    assert bot.BOT_RELEASE_VERSION == "4.1.36"
