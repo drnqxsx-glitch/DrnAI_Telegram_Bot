@@ -89,7 +89,7 @@ load_dotenv()
 
 import logging
 import subprocess
-BOT_VERSION = "4.1.39"
+BOT_VERSION = "4.1.40"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
@@ -6769,6 +6769,11 @@ def _kaya_image_catalog_price(card_text):
                 pass
     return values["toman"], values["credits"]
 
+def _kaya_catalog_page_is_optional_404(status_code, url, base_url):
+    """Return True only for a missing pagination page, never for the catalog root."""
+    return int(status_code) == 404 and url.rstrip("/") != base_url.rstrip("/")
+
+
 async def sync_kaya_catalog(force=False):
     """Fetch every KayaAI catalog page (/models/page/N) and atomically upsert prices.
 
@@ -6796,8 +6801,8 @@ async def sync_kaya_catalog(force=False):
     base_url = "https://kayaai.ir/models"
     headers = {"User-Agent": "DrnAI/3.8 pricing-sync"}
     timeout = httpx.Timeout(35.0, connect=15.0)
-    # KayaAI currently publishes a 12-page catalog. Seed every page explicitly
-    # so a missing/JS-rendered pagination link cannot silently skip later pages.
+    # Seed the known range, then follow any further pagination links discovered
+    # in the HTML. A stale final-page URL is handled as an optional 404 below.
     pages = [base_url] + [f"{base_url}/page/{page_no}" for page_no in range(2, 13)]
     seen_pages = set()
     parsed = {}
@@ -6814,9 +6819,12 @@ async def sync_kaya_catalog(force=False):
                 url = pages.pop(0)
                 if url in seen_pages:
                     continue
-                seen_pages.add(url)
                 response = await client.get(url)
+                if _kaya_catalog_page_is_optional_404(response.status_code, url, base_url):
+                    logging.getLogger("drn").info("KayaAI pagination page no longer exists (404): %s", url)
+                    continue
                 response.raise_for_status()
+                seen_pages.add(url)
                 html = response.text
                 parser = _KayaCatalogParser()
                 parser.feed(html)
@@ -6837,7 +6845,7 @@ async def sync_kaya_catalog(force=False):
                     if re.search(r"/models/page/\d+", href):
                         next_url = urljoin(url, href)
                         page_match = re.search(r"/models/page/(\d+)", next_url)
-                        if page_match and 2 <= int(page_match.group(1)) <= 12 and next_url not in seen_pages and next_url not in pages:
+                        if page_match and 2 <= int(page_match.group(1)) <= 30 and next_url not in seen_pages and next_url not in pages:
                             pages.append(next_url)
                         continue
                     if not re.search(r"/models/[^/?#]+", href):
@@ -6873,9 +6881,8 @@ async def sync_kaya_catalog(force=False):
                             image_parsed[canonical_id] = (image_toman, image_credits, txt[:2000])
                             image_price_sources[canonical_id] = "kayaai_models_per_image"
 
-                # Defensive fallback if pagination links are omitted from HTML.
-                # All 12 pages are seeded above; no catalog-discovery fallback
-                # may expand the visible/allowed model set.
+                # The seeded pages cover the previously observed catalog size; discovered links
+                # extend scanning when KayaAI adds pages. The allowlist still limits billable models.
 
             # Some cards expose only the model name while their detail page holds
             # the rate. Fetch detail pages only for the eight allowlisted models;
@@ -7016,12 +7023,11 @@ async def sync_kaya_catalog(force=False):
         # The site advertises all active model cards, but not every modality has
         # token input/output prices. Validate card coverage separately from the
         # subset eligible for token-rate pricing.
-        expected_pages = 12
         minimum_cards = max(100, int(advertised_total * 0.95)) if advertised_total else 100
-        if len(catalog_ids) < minimum_cards or len(seen_pages) < expected_pages:
+        if len(catalog_ids) < minimum_cards:
             raise RuntimeError(
                 f"incomplete catalog: cards={len(catalog_ids)}, priced={len(parsed)}, "
-                f"advertised={advertised_total}, pages={len(seen_pages)}/{expected_pages or '?'}; "
+                f"advertised={advertised_total}, successful_pages={len(seen_pages)}; "
                 "old snapshot retained"
             )
         if not parsed:
@@ -7071,7 +7077,7 @@ async def sync_kaya_catalog(force=False):
             )
             missing_text = sorted(KAYA_PRICING_TEXT_IDS - set(parsed))
             missing_image = sorted(KAYA_PRICING_IMAGE_IDS - set(image_parsed))
-            detail = (f"catalog pages={len(seen_pages)}/{expected_pages}; "
+            detail = (f"catalog pages={len(seen_pages)}; "
                       f"cards={len(catalog_ids)}; advertised={advertised_total or 'unknown'}; "
                       f"target_matches={len(target_catalog_ids)}/8; "
                       f"target_text_priced={len(parsed)}/8; target_image_cards={len(image_card_texts)}/3; "
