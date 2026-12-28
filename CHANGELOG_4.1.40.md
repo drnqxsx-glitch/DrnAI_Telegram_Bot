@@ -10,7 +10,8 @@
 
 ## Validation
 - Add offline regression tests for pagination-only 404 handling, root-page 404 rejection, and non-404 failures.
-- Existing CI compiles Python modules and runs the full unittest suite.
+- CI compile and shell syntax checks passed; all tests in `tests/test_core.py` passed.
+- The full suite remains red because 7 existing assertions/errors in `tests/test_subscriptions.py` fail; that file and its related subscription logic were not changed by this patch.
 
 ## Versions
 - Telegram Bot release: 4.1.36 (unchanged)
