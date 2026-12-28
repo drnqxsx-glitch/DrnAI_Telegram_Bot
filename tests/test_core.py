@@ -98,8 +98,14 @@ class Core(unittest.TestCase):
 class SharedCoreIntegration(unittest.TestCase):
     def test_bot_entrypoint_uses_shared_core(self):
         self.assertTrue(bot.__file__.replace("\\", "/").endswith("android_backend/shared_core.py"))
-        self.assertEqual(bot.BOT_VERSION, "4.1.39")
+        self.assertEqual(bot.BOT_VERSION, "4.1.40")
         self.assertEqual(bot.BOT_RELEASE_VERSION, "4.1.36")
+
+    def test_kaya_catalog_404_is_optional_only_for_pagination(self):
+        base = "https://kayaai.ir/models"
+        self.assertTrue(bot._kaya_catalog_page_is_optional_404(404, base + "/page/12", base))
+        self.assertFalse(bot._kaya_catalog_page_is_optional_404(404, base, base))
+        self.assertFalse(bot._kaya_catalog_page_is_optional_404(500, base + "/page/12", base))
 
     def test_subscription_prices_match_android_428_baseline(self):
         self.assertEqual(bot.SUBSCRIPTION_PRICES_TOMAN, {
