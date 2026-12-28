@@ -2,7 +2,7 @@ name: Python tests
 
 on:
   push:
-    branches: [main, fix/payment-quota-horde-atomicity, 'release/**']
+    branches: [main, fix/payment-quota-horde-atomicity, 'fix/**', 'release/**']
   pull_request:
     branches: [main]
 
@@ -19,7 +19,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
       - name: Compile Python sources
-        run: python -m py_compile bot.py android_backend/__init__.py android_backend/api_server.py
+        run: python -m py_compile bot.py android_backend/__init__.py android_backend/api_server.py android_backend/shared_core.py
       - name: Check shell scripts
         run: bash -n drnai start.sh apply_update.sh android_backend/start_api.sh
       - name: Run unit tests
