@@ -6169,18 +6169,18 @@ def _admin_section_view(section, lang="fa"):
     en = lang == "en"
     back = InlineKeyboardButton("⬅️ Dashboard" if en else "⬅️ داشبورد", callback_data="admin:refresh")
     sections = {
-        "users": (("👥 <b>Users</b>\nSearch, inspect profiles and manage app access." if en else "👥 <b>کاربران</b>\nجست‌وجو، پروفایل، کیف پول و دسترسی اپ کاربران.",
+        "users": ("👥 <b>Users</b>\nSearch, inspect profiles and manage app access." if en else "👥 <b>کاربران</b>\nجست‌وجو، پروفایل، کیف پول و دسترسی اپ کاربران.",
                    [("🔎 Search user" if en else "🔎 جست‌وجوی کاربر", "admin:users:search"),
                     ("📋 User directory" if en else "📋 فهرست کاربران", "admin:users:page:0")]),
-        "finance": (("💳 <b>Finance</b>\nPayments, subscriptions, ledger and admin activity." if en else "💳 <b>امور مالی</b>\nپرداخت‌ها، اشتراک‌ها، دفتر مالی و فعالیت مدیر.",
+        "finance": ("💳 <b>Finance</b>\nPayments, subscriptions, ledger and admin activity." if en else "💳 <b>امور مالی</b>\nپرداخت‌ها، اشتراک‌ها، دفتر مالی و فعالیت مدیر.",
                      [("📊 Finance overview" if en else "📊 گزارش مالی", "admin:finance"),
                       ("🧾 Payment history" if en else "🧾 تاریخچه پرداخت", "admin:payments:page:0"),
                       ("👑 Subscriptions" if en else "👑 مدیریت اشتراک‌ها", "admin:subs:page:0"),
                       ("📋 Admin activity" if en else "📋 فعالیت مدیر", "admin:audit:page:0")]),
-        "ai": (("🧠 <b>AI & pricing</b>\nModel status, provider usage and price sync." if en else "🧠 <b>هوش مصنوعی و تعرفه</b>\nوضعیت مدل‌ها، مصرف سرویس‌دهنده و همگام‌سازی قیمت.",
+        "ai": ("🧠 <b>AI & pricing</b>\nModel status, provider usage and price sync." if en else "🧠 <b>هوش مصنوعی و تعرفه</b>\nوضعیت مدل‌ها، مصرف سرویس‌دهنده و همگام‌سازی قیمت.",
                 [("🧠 Models & pricing" if en else "🧠 مدل‌ها و تعرفه‌ها", "admin:models"),
                  ("💱 Sync prices" if en else "💱 همگام‌سازی قیمت‌ها", "admin:syncprices")]),
-        "system": (("🔐 <b>Security & system</b>\nApp sessions, health, backups and guide." if en else "🔐 <b>امنیت و سیستم</b>\nنشست‌های اپ، سلامت سرویس، پشتیبان‌گیری و راهنما.",
+        "system": ("🔐 <b>Security & system</b>\nApp sessions, health, backups and guide." if en else "🔐 <b>امنیت و سیستم</b>\nنشست‌های اپ، سلامت سرویس، پشتیبان‌گیری و راهنما.",
                     [("🔐 App security" if en else "🔐 امنیت اپ و نشست‌ها", "admin:security"),
                      ("🩺 System health" if en else "🩺 سلامت سیستم", "admin:health"),
                      ("💾 Create backup" if en else "💾 تهیه نسخه پشتیبان", "admin:backup"),
