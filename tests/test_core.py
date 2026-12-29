@@ -99,7 +99,7 @@ class SharedCoreIntegration(unittest.TestCase):
     def test_bot_entrypoint_uses_shared_core(self):
         self.assertTrue(bot.__file__.replace("\\", "/").endswith("android_backend/shared_core.py"))
         self.assertEqual(bot.BOT_VERSION, "4.1.40")
-        self.assertEqual(bot.BOT_RELEASE_VERSION, "4.1.36")
+        self.assertEqual(bot.BOT_RELEASE_VERSION, "4.1.41")
 
     def test_kaya_catalog_404_is_optional_only_for_pagination(self):
         base = "https://kayaai.ir/models"
@@ -111,6 +111,26 @@ class SharedCoreIntegration(unittest.TestCase):
         self.assertEqual(bot.SUBSCRIPTION_PRICES_TOMAN, {
             "go": 99_000, "plus": 299_000, "pro": 599_000, "max": 999_000
         })
+
+
+    def test_telegram_runtime_only_registers_pairing_and_admin_handlers(self):
+        import inspect
+        source = inspect.getsource(bot.main)
+        self.assertIn('CommandHandler("app_pair"', source)
+        self.assertIn('CommandHandler("admin"', source)
+        self.assertNotIn('CommandHandler("start"', source)
+        self.assertNotIn('CommandHandler("reset"', source)
+        self.assertNotIn('CommandHandler("jobs"', source)
+        self.assertNotIn('handle_photo)', source)
+        self.assertNotIn('handle_document)', source)
+        self.assertIn('filters.User(user_id=ADMIN_ID)', source)
+        self.assertIn('pattern=r"^(admin_login|admin(?::|$)|payment:(approve|reject):)"', source)
+
+    def test_telegram_callbacks_reject_non_admin_users(self):
+        import inspect
+        source = inspect.getsource(bot.menu_callback)
+        self.assertIn('if user_id != ADMIN_ID:', source)
+        self.assertIn('not admin_session_active(user_id)', source)
 
 if __name__ == "__main__":
     unittest.main()
