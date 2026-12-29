@@ -38,7 +38,7 @@ class SubscriptionTests(unittest.TestCase):
     def test_model_selection_reports_exact_required_plan(self):
         self.assertEqual(bot.subscription_model_required_plan("openai/gpt-6-luna", "text"), "plus")
         self.assertEqual(bot.subscription_model_required_plan("openai/gpt-6.3-astra", "text"), "pro")
-        self.assertEqual(bot.subscription_model_required_plan("google/gemini-3.1-flash-lite-image", "image"), "go")
+        self.assertEqual(bot.subscription_model_required_plan("google/gemini-3.1-flash-lite-image", "image"), "plus")
         self.assertEqual(bot.subscription_model_required_plan("google/gemini-nano-banana-3", "image"), "pro")
         self.assertIn("Plus", bot.subscription_required_message("openai/gpt-6-luna", "text", "en"))
         self.assertIn("Pro", bot.subscription_required_message("openai/gpt-6.3-astra", "text", "en"))
