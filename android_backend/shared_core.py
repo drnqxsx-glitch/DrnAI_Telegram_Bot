@@ -6135,22 +6135,49 @@ ADMIN_COMMANDS_HELP = [
 ]
 
 def admin_panel_keyboard(lang="fa"):
-    is_en = (lang == "en")
+    """Compact admin home with four clear bilingual sections."""
+    is_en = lang == "en"
+    labels = (("👥 Users", "💳 Finance", "🧠 AI & pricing", "🔐 Security & system")
+              if is_en else ("👥 کاربران", "💳 مالی", "🧠 هوش مصنوعی و تعرفه", "🔐 امنیت و سیستم"))
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("👥 Users" if is_en else "👥 کاربران", callback_data="admin:users:page:0"),
-         InlineKeyboardButton("💳 Finance" if is_en else "💳 امور مالی", callback_data="admin:finance")],
-        [InlineKeyboardButton("🧾 Payments" if is_en else "🧾 پرداخت‌ها", callback_data="admin:payments:page:0"),
-         InlineKeyboardButton("👑 Subscriptions" if is_en else "👑 اشتراک‌ها", callback_data="admin:subs:page:0")],
-        [InlineKeyboardButton("🧠 Models & pricing" if is_en else "🧠 مدل‌ها و تعرفه", callback_data="admin:models"),
-         InlineKeyboardButton("🔐 App sessions" if is_en else "🔐 نشست‌های اپ", callback_data="admin:security")],
-        [InlineKeyboardButton("📋 Admin audit" if is_en else "📋 گزارش مدیر", callback_data="admin:audit:page:0")],
-        [InlineKeyboardButton("🩺 Health" if is_en else "سلامت 🩺 سیستم", callback_data="admin:health"),
-         InlineKeyboardButton("💱 Sync prices" if is_en else "همگام‌سازی قیمت", callback_data="admin:syncprices")],
-        [InlineKeyboardButton("💾 Backup" if is_en else "بک‌آپ فوری", callback_data="admin:backup"),
-         InlineKeyboardButton("📖 Guide" if is_en else "راهنما", callback_data="admin:help")],
+        [InlineKeyboardButton(labels[0], callback_data="admin:section:users"),
+         InlineKeyboardButton(labels[1], callback_data="admin:section:finance")],
+        [InlineKeyboardButton(labels[2], callback_data="admin:section:ai"),
+         InlineKeyboardButton(labels[3], callback_data="admin:section:system")],
+        [InlineKeyboardButton("🌐 فارسی / English", callback_data="admin:lang:toggle"),
+         InlineKeyboardButton("🔄 " + ("Refresh" if is_en else "به‌روزرسانی"), callback_data="admin:refresh")],
         [InlineKeyboardButton(t(lang, "main_menu_btn"), callback_data="home")],
     ])
 
+
+def _admin_section_view(section, lang="fa"):
+    """Bilingual submenu; every action is routed to an existing handler."""
+    en = lang == "en"
+    back = InlineKeyboardButton("⬅️ Dashboard" if en else "⬅️ داشبورد", callback_data="admin:refresh")
+    sections = {
+        "users": (("👥 <b>Users</b>\nSearch, inspect profiles and manage app access." if en else "👥 <b>کاربران</b>\nجست‌وجو، پروفایل، کیف پول و دسترسی اپ کاربران.",
+                   [("🔎 Search user" if en else "🔎 جست‌وجوی کاربر", "admin:users:search"),
+                    ("📋 User directory" if en else "📋 فهرست کاربران", "admin:users:page:0")]),
+        "finance": (("💳 <b>Finance</b>\nPayments, subscriptions, ledger and admin activity." if en else "💳 <b>امور مالی</b>\nپرداخت‌ها، اشتراک‌ها، دفتر مالی و فعالیت مدیر.",
+                     [("📊 Finance overview" if en else "📊 گزارش مالی", "admin:finance"),
+                      ("🧾 Payment history" if en else "🧾 تاریخچه پرداخت", "admin:payments:page:0"),
+                      ("👑 Subscriptions" if en else "👑 مدیریت اشتراک‌ها", "admin:subs:page:0"),
+                      ("📋 Admin activity" if en else "📋 فعالیت مدیر", "admin:audit:page:0")]),
+        "ai": (("🧠 <b>AI & pricing</b>\nModel status, provider usage and price sync." if en else "🧠 <b>هوش مصنوعی و تعرفه</b>\nوضعیت مدل‌ها، مصرف سرویس‌دهنده و همگام‌سازی قیمت.",
+                [("🧠 Models & pricing" if en else "🧠 مدل‌ها و تعرفه‌ها", "admin:models"),
+                 ("💱 Sync prices" if en else "💱 همگام‌سازی قیمت‌ها", "admin:syncprices")]),
+        "system": (("🔐 <b>Security & system</b>\nApp sessions, health, backups and guide." if en else "🔐 <b>امنیت و سیستم</b>\nنشست‌های اپ، سلامت سرویس، پشتیبان‌گیری و راهنما.",
+                    [("🔐 App security" if en else "🔐 امنیت اپ و نشست‌ها", "admin:security"),
+                     ("🩺 System health" if en else "🩺 سلامت سیستم", "admin:health"),
+                     ("💾 Create backup" if en else "💾 تهیه نسخه پشتیبان", "admin:backup"),
+                     ("📖 Admin guide" if en else "📖 راهنمای مدیریت", "admin:help")]),
+    }
+    if section not in sections:
+        raise ValueError("Unknown admin section")
+    title, items = sections[section]
+    rows = [[InlineKeyboardButton(label, callback_data=callback)] for label, callback in items]
+    rows.append([back])
+    return title, InlineKeyboardMarkup(rows)
 
 def _admin_audit(admin_id, action, target_user_id=None, details=""):
     with db() as c:
