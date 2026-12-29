@@ -6553,7 +6553,7 @@ async def _admin_apply_subscription_change(q, context, action, user_id, plan=Non
 def admin_commands_help_text(lang="fa"):
     is_en = (lang == "en")
     lines = [
-        f"📖 <b>{'Admin Commands & Features Guide' if is_en else 'راهنمای کامل دستورات و قابلیت‌های مدیریت'} (v{BOT_VERSION})</b>",
+        f"📖 <b>{'Admin Commands & Features Guide' if is_en else 'راهنمای کامل دستورات و قابلیت‌های مدیریت'} (v{globals().get('BOT_RELEASE_VERSION', BOT_VERSION)})</b>",
         "",
     ]
     # Keep every command as its own readable paragraph in Telegram.
@@ -6604,7 +6604,7 @@ def _admin_stats_text(lang="fa"):
         return f"{seconds // 86400}d ago" if is_en else f"{seconds // 86400} روز پیش"
 
     lines = [
-        f"🔐 {'Admin Panel' if is_en else 'پنل مدیریت ربات'} (v{BOT_VERSION})",
+        f"🔐 {'Admin Panel' if is_en else 'پنل مدیریت ربات'} (v{globals().get('BOT_RELEASE_VERSION', BOT_VERSION)})",
         "",
         f"👥 {'Total users' if is_en else 'کل کاربران ثبت‌شده'}: {total}",
         f"🟢 {'Active 24h' if is_en else 'فعال در ۲۴ ساعت اخیر'}: {day}",
