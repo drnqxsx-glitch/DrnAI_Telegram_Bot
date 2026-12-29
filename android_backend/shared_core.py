@@ -579,8 +579,13 @@ def init_db():
         )""")
         c.execute("""CREATE TABLE IF NOT EXISTS horde_jobs (
             job_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, chat_id INTEGER NOT NULL,
-            model TEXT, prompt TEXT, created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending'
+            model TEXT, prompt TEXT, created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+            quota_plan TEXT, quota_day TEXT
         )""")
+        horde_cols = {r[1] for r in c.execute("PRAGMA table_info(horde_jobs)").fetchall()}
+        for col in ("quota_plan", "quota_day"):
+            if col not in horde_cols:
+                c.execute(f"ALTER TABLE horde_jobs ADD COLUMN {col} TEXT")
         c.execute("""CREATE TABLE IF NOT EXISTS quota_snapshots (
             provider TEXT PRIMARY KEY, remaining_requests TEXT, remaining_tokens TEXT,
             captured_at TEXT NOT NULL
@@ -1942,12 +1947,15 @@ def model_usage_summary(user_id):
             FROM usage WHERE user_id=? AND model IS NOT NULL
             GROUP BY provider, model ORDER BY ok DESC, n DESC LIMIT 12""", (user_id,)).fetchall()
 
-def save_horde_job(job_id, user_id, chat_id, model, prompt):
+def save_horde_job(job_id, user_id, chat_id, model, prompt, quota_plan=None, quota_day=None):
+    """Persist a provider job without ever resetting an existing terminal state."""
     with db() as c:
-        c.execute("""INSERT OR REPLACE INTO horde_jobs
-            (job_id,user_id,chat_id,model,prompt,created_at,status)
-            VALUES(?,?,?,?,?,?, 'pending')""",
-            (job_id, user_id, chat_id, model or '', prompt[:500], datetime.now(timezone.utc).isoformat()))
+        c.execute("""INSERT INTO horde_jobs
+            (job_id,user_id,chat_id,model,prompt,created_at,status,quota_plan,quota_day)
+            VALUES(?,?,?,?,?,?, 'pending',?,?)
+            ON CONFLICT(job_id) DO NOTHING""",
+            (str(job_id), int(user_id), int(chat_id), model or '', str(prompt)[:500],
+             datetime.now(timezone.utc).isoformat(), quota_plan, quota_day))
 
 def pending_horde_jobs(user_id):
     with db() as c:
@@ -1955,9 +1963,12 @@ def pending_horde_jobs(user_id):
 
 def finish_horde_job(job_id, status, detail=''):
     with db() as c:
-        c.execute("UPDATE horde_jobs SET status=? WHERE job_id=?", (status, job_id))
-        c.execute("UPDATE usage SET status=?, detail=? WHERE provider='horde' AND kind='image' AND detail=?",
-                  (status, (detail or f'job={job_id}')[:1000], f'job={job_id}'))
+        cur = c.execute("UPDATE horde_jobs SET status=? WHERE job_id=? AND status='pending'",
+                        (str(status), str(job_id)))
+        if cur.rowcount == 1:
+            c.execute("UPDATE usage SET status=?, detail=? WHERE provider='horde' AND kind='image' AND detail=?",
+                      (status, (detail or f'job={job_id}')[:1000], f'job={job_id}'))
+        return cur.rowcount == 1
 
 def save_quota_snapshot(provider, remaining_requests, remaining_tokens):
     with db() as c:
@@ -3063,14 +3074,14 @@ def current_subscription_plan(user_id: int) -> str:
     return str(row[0]) if row else "free"
 
 def subscription_limits(plan: str):
-    """Daily independent quotas: text messages, image analysis, image generation."""
+    """Daily quotas: text and image analysis share one counter; image generation is separate."""
     return {
-        "free": (10, 10, 1),
-        "go": (30, 30, 3),
-        "plus": (50, 50, 5),
-        "pro": (150, 150, 15),
-        "max": (300, 300, 30),
-    }.get(str(plan or "free").lower(), (10, 10, 1))
+        "free": (10, 1),
+        "go": (30, 3),
+        "plus": (50, 5),
+        "pro": (150, 15),
+        "max": (300, 30),
+    }.get(str(plan or "free").lower(), (10, 1))
 
 def subscription_model_allowed(user_id: int, model: str, kind="text") -> bool:
     plan = current_subscription_plan(user_id)
@@ -3157,20 +3168,15 @@ def subscription_usage(user_id: int):
     return (int(row[0]), int(row[1])) if row else (0, 0)
 
 def reserve_subscription_quota(user_id: int, kind: str) -> tuple[bool, int, int]:
-    """Atomically reserve one daily subscription request.
-
-    Text chat, incoming-image analysis and image generation use separate counters. A successful reservation is consumed;
-    callers must release it on every failed request.
-    """
+    """Atomically reserve one daily quota: text+image analysis share; image generation is separate."""
     plan = current_subscription_plan(int(user_id))
     if plan == "free" or int(user_id) == ADMIN_ID:
         return True, 10**9, 10**9
     if kind not in ("text", "image", "image_analysis"):
         raise ValueError("Invalid subscription quota kind")
-    text_limit, analysis_limit, generation_limit = subscription_limits(plan)
-    limits = {"text": text_limit, "image_analysis": analysis_limit, "image": generation_limit}
-    limit = limits[kind]
-    col = "text_count" if kind == "text" else ("image_count" if kind == "image" else "image_analysis_count")
+    shared_limit, generation_limit = subscription_limits(plan)
+    limit = generation_limit if kind == "image" else shared_limit
+    col = "image_count" if kind == "image" else "text_count"
     day = tehran_day()
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
@@ -3193,16 +3199,17 @@ def reserve_subscription_quota(user_id: int, kind: str) -> tuple[bool, int, int]
             return False, limit, 0
     return True, limit, max(0, limit - used - 1)
 
-def release_subscription_quota(user_id: int, kind: str):
+def release_subscription_quota(user_id: int, kind: str, reservation_day=None):
     if current_subscription_plan(user_id) == "free" or int(user_id) == ADMIN_ID:
         return
     if kind not in ("text", "image", "image_analysis"):
         return
-    col = "text_count" if kind == "text" else ("image_count" if kind == "image" else "image_analysis_count")
+    col = "image_count" if kind == "image" else "text_count"
+    day = str(reservation_day or tehran_day())
     with db() as c:
         c.execute(
             f"UPDATE subscription_daily_usage SET {col}=MAX(0,{col}-1) WHERE user_id=? AND day=?",
-            (int(user_id), tehran_day()),
+            (int(user_id), day),
         )
 
 
@@ -3653,9 +3660,8 @@ async def subscription_live_price(plan: str):
     if text_cost is None or image_cost is None:
         raise RuntimeError("هزینه واقعی همه مدل‌های پلن قابل تأیید نیست.")
 
-    daily_text, daily_image_analysis, daily_image_generation = subscription_limits(plan)
-    total_credits = (text_cost * (daily_text + daily_image_analysis) +
-                     image_cost * daily_image_generation) * 30
+    daily_shared, daily_image_generation = subscription_limits(plan)
+    total_credits = (text_cost * daily_shared + image_cost * daily_image_generation) * 30
     provider_cost_toman = total_credits * fx
     margin = 0.25
     # Subscription pricing always targets a fixed 25% true gross margin; the legacy
@@ -5102,7 +5108,7 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             quota_ok, _, _ = reserve_subscription_quota(user_id, "image")
             if not quota_ok:
-                limit = subscription_limits(current_subscription_plan(user_id))[2]
+                limit = subscription_limits(current_subscription_plan(user_id))[1]
                 await update.message.reply_text((f"سهمیه روزانه تصویر شما ({limit}) تمام شده است." if lang != "en" else f"Your daily image allowance ({limit}) is exhausted."), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("مشاهده اشتراک" if lang != "en" else "Subscription", callback_data="subscriptions")]]))
                 return
             image_quota_reserved = True
@@ -5190,7 +5196,7 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if image_plan in ("go", "plus", "pro", "max"):
             quota_ok, _, _ = reserve_subscription_quota(user_id, "image")
             if not quota_ok:
-                limit = subscription_limits(image_plan)[2]
+                limit = subscription_limits(image_plan)[1]
                 await update.message.reply_text((f"سهمیه روزانه تصویر ({limit}) تمام شده است." if lang != "en" else f"Your daily image allowance ({limit}) is exhausted."), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("مشاهده اشتراک" if lang != "en" else "Subscription", callback_data="subscriptions")]]))
                 return
             image_quota_reserved = True
