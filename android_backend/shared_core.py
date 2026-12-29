@@ -391,27 +391,27 @@ def _zarinpal_endpoints():
     )
 
 def credit_gateway_payment(req_id: int, ref_id: str) -> bool:
-    """Mark an invoice approved and credit the wallet, exactly once."""
+    """Atomically approve an invoice and apply its wallet/subscription grant exactly once."""
     now = datetime.now(timezone.utc).isoformat()
     with db() as c:
-        req = c.execute("SELECT user_id, tokens, COALESCE(plan,'') AS plan, COALESCE(wallet_tenths,0) AS wallet_tenths FROM payment_requests WHERE id=?", (req_id,)).fetchone()
-        cur = c.execute("UPDATE payment_requests SET status='approved', reference=?, reviewed_at=? WHERE id=? AND status!='approved'",
+        req = c.execute("SELECT user_id,tokens,COALESCE(plan,'') AS plan,COALESCE(wallet_tenths,0) AS wallet_tenths FROM payment_requests WHERE id=?", (req_id,)).fetchone()
+        if not req:
+            return False
+        cur = c.execute("UPDATE payment_requests SET status='approved',reference=?,reviewed_at=? WHERE id=? AND status!='approved'",
                         (f"ZP:{ref_id}", now, req_id))
-        if not req or cur.rowcount != 1:
+        if cur.rowcount != 1:
             return False
         uid = int(req["user_id"])
-        if req["plan"] in ("go", "plus", "pro", "max"):
-            # Subscription activation is handled after the transaction below.
-            pass
+        if req["plan"] in ("go","plus","pro","max"):
+            credit_subscription_purchase(uid, req["plan"], req_id, now,
+                                          wallet_tenths=req["wallet_tenths"], conn=c)
         else:
             tenths = int(req["tokens"]) * 10
             c.execute("INSERT OR IGNORE INTO wallets(user_id) VALUES(?)", (uid,))
-            c.execute("UPDATE wallets SET balance_tenths=balance_tenths+?, purchased_tenths=purchased_tenths+? WHERE user_id=?",
-                      (tenths, tenths, uid))
+            c.execute("UPDATE wallets SET balance_tenths=balance_tenths+?,purchased_tenths=purchased_tenths+? WHERE user_id=?",
+                      (tenths,tenths,uid))
             c.execute("INSERT INTO wallet_transactions(user_id,delta_tenths,kind,description,created_at) VALUES(?,?,?,?,?)",
-                      (uid, tenths, "purchase", f"پرداخت خودکار #{req_id} (Ref:{ref_id})", now))
-    if req["plan"] in ("go", "plus", "pro", "max"):
-        credit_subscription_purchase(uid, req["plan"], req_id, now, wallet_tenths=req["wallet_tenths"])
+                      (uid,tenths,"purchase",f"پرداخت خودکار #{req_id} (Ref:{ref_id})",now))
     return True
 
 async def auto_verify_payments(app):
@@ -579,8 +579,13 @@ def init_db():
         )""")
         c.execute("""CREATE TABLE IF NOT EXISTS horde_jobs (
             job_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, chat_id INTEGER NOT NULL,
-            model TEXT, prompt TEXT, created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending'
+            model TEXT, prompt TEXT, created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+            quota_plan TEXT, quota_day TEXT
         )""")
+        horde_cols = {r[1] for r in c.execute("PRAGMA table_info(horde_jobs)").fetchall()}
+        for col in ("quota_plan", "quota_day"):
+            if col not in horde_cols:
+                c.execute(f"ALTER TABLE horde_jobs ADD COLUMN {col} TEXT")
         c.execute("""CREATE TABLE IF NOT EXISTS quota_snapshots (
             provider TEXT PRIMARY KEY, remaining_requests TEXT, remaining_tokens TEXT,
             captured_at TEXT NOT NULL
@@ -1942,22 +1947,33 @@ def model_usage_summary(user_id):
             FROM usage WHERE user_id=? AND model IS NOT NULL
             GROUP BY provider, model ORDER BY ok DESC, n DESC LIMIT 12""", (user_id,)).fetchall()
 
-def save_horde_job(job_id, user_id, chat_id, model, prompt):
+def save_horde_job(job_id, user_id, chat_id, model, prompt, quota_plan=None, quota_day=None):
+    """Persist a provider job without ever resetting an existing terminal state."""
+    if quota_plan is None:
+        quota_plan = current_subscription_plan(int(user_id))
+    if quota_day is None:
+        quota_day = tehran_day()
     with db() as c:
-        c.execute("""INSERT OR REPLACE INTO horde_jobs
-            (job_id,user_id,chat_id,model,prompt,created_at,status)
-            VALUES(?,?,?,?,?,?, 'pending')""",
-            (job_id, user_id, chat_id, model or '', prompt[:500], datetime.now(timezone.utc).isoformat()))
+        c.execute("""INSERT INTO horde_jobs
+            (job_id,user_id,chat_id,model,prompt,created_at,status,quota_plan,quota_day)
+            VALUES(?,?,?,?,?,?, 'pending',?,?)
+            ON CONFLICT(job_id) DO NOTHING""",
+            (str(job_id), int(user_id), int(chat_id), model or '', str(prompt)[:500],
+             datetime.now(timezone.utc).isoformat(), quota_plan, quota_day))
 
 def pending_horde_jobs(user_id):
     with db() as c:
         return c.execute("SELECT * FROM horde_jobs WHERE user_id=? AND status='pending' ORDER BY created_at", (user_id,)).fetchall()
 
 def finish_horde_job(job_id, status, detail=''):
+    """Finalize a claimed or pending job once; delivery workers claim as 'delivering'."""
     with db() as c:
-        c.execute("UPDATE horde_jobs SET status=? WHERE job_id=?", (status, job_id))
-        c.execute("UPDATE usage SET status=?, detail=? WHERE provider='horde' AND kind='image' AND detail=?",
-                  (status, (detail or f'job={job_id}')[:1000], f'job={job_id}'))
+        cur = c.execute("UPDATE horde_jobs SET status=? WHERE job_id=? AND status IN ('pending','delivering')",
+                        (str(status), str(job_id)))
+        if cur.rowcount == 1:
+            c.execute("UPDATE usage SET status=?, detail=? WHERE provider='horde' AND kind='image' AND detail=?",
+                      (status, (detail or f'job={job_id}')[:1000], f'job={job_id}'))
+        return cur.rowcount == 1
 
 def save_quota_snapshot(provider, remaining_requests, remaining_tokens):
     with db() as c:
@@ -2648,11 +2664,17 @@ async def image_generate(prompt: str, model: str = "", user_id=None, chat_id=Non
         if not job_id:
             raise RuntimeError("شناسه درخواست تصویر از AI Horde دریافت نشد.")
         if user_id is not None and chat_id is not None:
-            save_horde_job(job_id, user_id, chat_id, model, prompt)
+            save_horde_job(job_id, user_id, chat_id, model, prompt,
+                           current_subscription_plan(int(user_id)), tehran_day())
         deadline = time.monotonic() + HORDE_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             await asyncio.sleep(max(2, HORDE_POLL_SECONDS))
-            state = await horde_check_job(job_id)
+            try:
+                state = await horde_check_job(job_id)
+            except Exception as exc:
+                # The provider accepted the job; a polling outage is not a failed generation.
+                # Keep the job and its quota reservation pending for later reconciliation.
+                raise HordePendingError(job_id, "ارتباط موقت با سرویس قطع شد؛ درخواست در صف باقی مانده است. شناسه: " + str(job_id)) from exc
             if state["state"] == "faulted":
                 detail = state.get("detail", "علت نامشخص")
                 finish_horde_job(job_id, "error", detail)
@@ -3063,14 +3085,14 @@ def current_subscription_plan(user_id: int) -> str:
     return str(row[0]) if row else "free"
 
 def subscription_limits(plan: str):
-    """Daily independent quotas: text messages, image analysis, image generation."""
+    """Daily quotas: text and image analysis share one counter; image generation is separate."""
     return {
-        "free": (10, 10, 1),
-        "go": (30, 30, 3),
-        "plus": (50, 50, 5),
-        "pro": (150, 150, 15),
-        "max": (300, 300, 30),
-    }.get(str(plan or "free").lower(), (10, 10, 1))
+        "free": (10, 1),
+        "go": (30, 3),
+        "plus": (50, 5),
+        "pro": (150, 15),
+        "max": (300, 30),
+    }.get(str(plan or "free").lower(), (10, 1))
 
 def subscription_model_allowed(user_id: int, model: str, kind="text") -> bool:
     plan = current_subscription_plan(user_id)
@@ -3157,20 +3179,15 @@ def subscription_usage(user_id: int):
     return (int(row[0]), int(row[1])) if row else (0, 0)
 
 def reserve_subscription_quota(user_id: int, kind: str) -> tuple[bool, int, int]:
-    """Atomically reserve one daily subscription request.
-
-    Text chat, incoming-image analysis and image generation use separate counters. A successful reservation is consumed;
-    callers must release it on every failed request.
-    """
+    """Atomically reserve one daily quota: text+image analysis share; image generation is separate."""
     plan = current_subscription_plan(int(user_id))
     if plan == "free" or int(user_id) == ADMIN_ID:
         return True, 10**9, 10**9
     if kind not in ("text", "image", "image_analysis"):
         raise ValueError("Invalid subscription quota kind")
-    text_limit, analysis_limit, generation_limit = subscription_limits(plan)
-    limits = {"text": text_limit, "image_analysis": analysis_limit, "image": generation_limit}
-    limit = limits[kind]
-    col = "text_count" if kind == "text" else ("image_count" if kind == "image" else "image_analysis_count")
+    shared_limit, generation_limit = subscription_limits(plan)
+    limit = generation_limit if kind == "image" else shared_limit
+    col = "image_count" if kind == "image" else "text_count"
     day = tehran_day()
     with db() as c:
         c.execute("BEGIN IMMEDIATE")
@@ -3193,80 +3210,65 @@ def reserve_subscription_quota(user_id: int, kind: str) -> tuple[bool, int, int]
             return False, limit, 0
     return True, limit, max(0, limit - used - 1)
 
-def release_subscription_quota(user_id: int, kind: str):
+def release_subscription_quota(user_id: int, kind: str, reservation_day=None):
     if current_subscription_plan(user_id) == "free" or int(user_id) == ADMIN_ID:
         return
     if kind not in ("text", "image", "image_analysis"):
         return
-    col = "text_count" if kind == "text" else ("image_count" if kind == "image" else "image_analysis_count")
+    col = "image_count" if kind == "image" else "text_count"
+    day = str(reservation_day or tehran_day())
     with db() as c:
         c.execute(
             f"UPDATE subscription_daily_usage SET {col}=MAX(0,{col}-1) WHERE user_id=? AND day=?",
-            (int(user_id), tehran_day()),
+            (int(user_id), day),
         )
 
 
-def subscription_set_plan(user_id: int, plan: str, days=30, preserve_expiry=False):
+def subscription_set_plan(user_id: int, plan: str, days=30, preserve_expiry=False, conn=None):
     if plan not in ("go", "plus", "pro", "max"):
         raise ValueError("Invalid subscription plan")
-
     now = datetime.now(timezone.utc)
     now_value = now.isoformat()
-
-    with db() as c:
-        row = c.execute(
-            "SELECT plan, starts_at, expires_at FROM subscriptions WHERE user_id=?",
-            (int(user_id),)
-        ).fetchone()
-
-        if row:
-            try:
-                old_exp = datetime.fromisoformat(
-                    str(row["expires_at"]).replace("Z", "+00:00")
-                )
-                if old_exp.tzinfo is None:
-                    old_exp = old_exp.replace(tzinfo=timezone.utc)
-                active = old_exp > now
-            except Exception:
-                active = False
-        else:
+    if conn is None:
+        with db() as owned:
+            return subscription_set_plan(user_id, plan, days, preserve_expiry, conn=owned)
+    c = conn
+    row = c.execute(
+        "SELECT plan, starts_at, expires_at FROM subscriptions WHERE user_id=?",
+        (int(user_id),)
+    ).fetchone()
+    if row:
+        try:
+            old_exp = datetime.fromisoformat(str(row["expires_at"]).replace("Z", "+00:00"))
+            if old_exp.tzinfo is None:
+                old_exp = old_exp.replace(tzinfo=timezone.utc)
+            active = old_exp > now
+        except Exception:
             active = False
-
-        # Administrator changes an active subscription's tier without
-        # changing either date or any wallet/subscription grant balance.
-        if preserve_expiry and row and active:
-            c.execute(
-                "UPDATE subscriptions SET plan=?, updated_at=? WHERE user_id=?",
-                (plan, now_value, int(user_id))
-            )
-            return
-
-        # Normal user purchase/renewal behavior.
-        start = now
-        original_start = now_value
-
-        if row and active and str(row["plan"]) == plan:
-            start = old_exp
-            original_start = row["starts_at"] or now_value
-
-        expiry = start + timedelta(days=int(days))
-
-        c.execute(
-            "INSERT INTO subscriptions "
-            "(user_id,plan,starts_at,expires_at,nsfw_enabled,"
-            "nsfw_text_locked,nsfw_image_locked,web_search_enabled,updated_at) "
-            "VALUES(?,?,?,?,1,1,1,0,?) "
-            "ON CONFLICT(user_id) DO UPDATE SET "
-            "plan=excluded.plan, starts_at=excluded.starts_at, "
-            "expires_at=excluded.expires_at, nsfw_enabled=1, "
-            "nsfw_text_locked=1, nsfw_image_locked=1, "
-            "web_search_enabled=0, updated_at=excluded.updated_at",
-            (
-                int(user_id), plan, original_start,
-                expiry.isoformat(), now_value
-            )
-        )
-
+    else:
+        active = False
+    if preserve_expiry and row and active:
+        c.execute("UPDATE subscriptions SET plan=?, updated_at=? WHERE user_id=?",
+                  (plan, now_value, int(user_id)))
+        return
+    start = now
+    original_start = now_value
+    if row and active and str(row["plan"]) == plan:
+        start = old_exp
+        original_start = row["starts_at"] or now_value
+    expiry = start + timedelta(days=int(days))
+    c.execute(
+        "INSERT INTO subscriptions "
+        "(user_id,plan,starts_at,expires_at,nsfw_enabled,"
+        "nsfw_text_locked,nsfw_image_locked,web_search_enabled,updated_at) "
+        "VALUES(?,?,?,?,1,1,1,0,?) "
+        "ON CONFLICT(user_id) DO UPDATE SET "
+        "plan=excluded.plan, starts_at=excluded.starts_at, "
+        "expires_at=excluded.expires_at, nsfw_enabled=1, "
+        "nsfw_text_locked=1, nsfw_image_locked=1, "
+        "web_search_enabled=0, updated_at=excluded.updated_at",
+        (int(user_id), plan, original_start, expiry.isoformat(), now_value)
+    )
 
 
 def subscription_grant_tenths(plan: str) -> int:
@@ -3277,25 +3279,24 @@ def subscription_grant_tenths(plan: str) -> int:
     return toman_to_wallet_tenths(Decimal(SUBSCRIPTION_PRICES_TOMAN[plan]) * multiplier)
 
 
-def credit_subscription_purchase(user_id: int, plan: str, payment_id: int, created_at=None, wallet_tenths=None) -> int:
-    """Idempotently credit the exact token amount recorded on the invoice, then activate the tier."""
-    # Freeze the grant at invoice creation: changing TOKEN_PRICE_RIAL later must not
-    # alter a customer's paid entitlement. Legacy invoices with zero snapshot fall back safely.
+def credit_subscription_purchase(user_id: int, plan: str, payment_id: int, created_at=None, wallet_tenths=None, conn=None) -> int:
+    """Idempotently grant wallet credit and activate subscription in the same transaction."""
     tenths = int(wallet_tenths or 0)
     if tenths <= 0:
         tenths = subscription_grant_tenths(plan)
     now = created_at or datetime.now(timezone.utc).isoformat()
-    with db() as c:
-        cur = c.execute("INSERT OR IGNORE INTO subscription_grants(payment_id,user_id,plan,wallet_tenths,created_at) VALUES(?,?,?,?,?)",
-                        (int(payment_id), int(user_id), plan, int(tenths), now))
-        if cur.rowcount == 1:
-            c.execute("INSERT OR IGNORE INTO wallets(user_id) VALUES(?)", (int(user_id),))
-            c.execute("UPDATE wallets SET balance_tenths=balance_tenths+?,purchased_tenths=purchased_tenths+? WHERE user_id=?",
-                      (int(tenths), int(tenths), int(user_id)))
-            c.execute("INSERT INTO wallet_transactions(user_id,delta_tenths,kind,description,created_at) VALUES(?,?,?,?,?)",
-                      (int(user_id), int(tenths), "subscription", f"اعتبار اشتراک {plan.upper()} · فاکتور #{int(payment_id)}", now))
-    # Activation is safe to repeat; token credit is guarded by subscription_grants.
-    subscription_set_plan(int(user_id), plan, SUBSCRIPTION_DAYS)
+    if conn is None:
+        with db() as owned:
+            return credit_subscription_purchase(user_id, plan, payment_id, now, tenths, conn=owned)
+    cur = conn.execute("INSERT OR IGNORE INTO subscription_grants(payment_id,user_id,plan,wallet_tenths,created_at) VALUES(?,?,?,?,?)",
+                       (int(payment_id), int(user_id), plan, int(tenths), now))
+    if cur.rowcount == 1:
+        conn.execute("INSERT OR IGNORE INTO wallets(user_id) VALUES(?)", (int(user_id),))
+        conn.execute("UPDATE wallets SET balance_tenths=balance_tenths+?,purchased_tenths=purchased_tenths+? WHERE user_id=?",
+                     (int(tenths), int(tenths), int(user_id)))
+        conn.execute("INSERT INTO wallet_transactions(user_id,delta_tenths,kind,description,created_at) VALUES(?,?,?,?,?)",
+                     (int(user_id), int(tenths), "subscription", f"اعتبار اشتراک {plan.upper()} · فاکتور #{int(payment_id)}", now))
+    subscription_set_plan(int(user_id), plan, SUBSCRIPTION_DAYS, conn=conn)
     return int(tenths)
 
 
@@ -3653,9 +3654,8 @@ async def subscription_live_price(plan: str):
     if text_cost is None or image_cost is None:
         raise RuntimeError("هزینه واقعی همه مدل‌های پلن قابل تأیید نیست.")
 
-    daily_text, daily_image_analysis, daily_image_generation = subscription_limits(plan)
-    total_credits = (text_cost * (daily_text + daily_image_analysis) +
-                     image_cost * daily_image_generation) * 30
+    daily_shared, daily_image_generation = subscription_limits(plan)
+    total_credits = (text_cost * daily_shared + image_cost * daily_image_generation) * 30
     provider_cost_toman = total_credits * fx
     margin = 0.25
     # Subscription pricing always targets a fixed 25% true gross margin; the legacy
@@ -3713,6 +3713,15 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = q.from_user.id
     action = q.data
     lang = get_user_lang(user_id, context)
+    if user_id != ADMIN_ID:
+        await q.answer(t(lang, "admin_denied"), show_alert=True)
+        return
+    if action != "admin_login" and not action.startswith(("admin:", "payment:approve:", "payment:reject:")):
+        await q.answer("عملیات نامعتبر است.", show_alert=True)
+        return
+    if action != "admin_login" and not admin_session_active(user_id):
+        await ask_admin_password(update, context)
+        return
     # Keep paid model catalog visible to every plan; subscription checks happen on selection.
     if action in ("text:tier:paid", "provider:kaya"):
         # Normalize every entry path into the same paid-model selector.
@@ -5093,7 +5102,7 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
             quota_ok, _, _ = reserve_subscription_quota(user_id, "image")
             if not quota_ok:
-                limit = subscription_limits(current_subscription_plan(user_id))[2]
+                limit = subscription_limits(current_subscription_plan(user_id))[1]
                 await update.message.reply_text((f"سهمیه روزانه تصویر شما ({limit}) تمام شده است." if lang != "en" else f"Your daily image allowance ({limit}) is exhausted."), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("مشاهده اشتراک" if lang != "en" else "Subscription", callback_data="subscriptions")]]))
                 return
             image_quota_reserved = True
@@ -5181,7 +5190,7 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if image_plan in ("go", "plus", "pro", "max"):
             quota_ok, _, _ = reserve_subscription_quota(user_id, "image")
             if not quota_ok:
-                limit = subscription_limits(image_plan)[2]
+                limit = subscription_limits(image_plan)[1]
                 await update.message.reply_text((f"سهمیه روزانه تصویر ({limit}) تمام شده است." if lang != "en" else f"Your daily image allowance ({limit}) is exhausted."), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("مشاهده اشتراک" if lang != "en" else "Subscription", callback_data="subscriptions")]]))
                 return
             image_quota_reserved = True
@@ -5790,15 +5799,18 @@ def release_horde_job(job_id):
         c.execute("UPDATE horde_jobs SET status='pending' WHERE job_id=? AND status='delivering'", (job_id,))
 
 def fail_horde_job(job, detail):
-    """Close a failed job and give today's free quota back."""
-    finish_horde_job(job["job_id"], "error", detail)
+    """Finalize a failed job and release only the quota reserved for that job."""
+    if not finish_horde_job(job["job_id"], "error", detail):
+        return False
     created = datetime.fromisoformat(job["created_at"]) + timedelta(hours=3, minutes=30)
     with db() as c:
-        # Refund the quota against the same Tehran calendar day on which
-        # the image request was created. Do not compare it with today's date:
-        # delayed failures must still refund the original reservation.
         c.execute("UPDATE free_usage SET count=MAX(0,count-1) WHERE user_id=? AND day=? AND kind='image'",
                   (job["user_id"], str(created.date())))
+    plan = str(job["quota_plan"] or "") if "quota_plan" in job.keys() else ""
+    reservation_day = job["quota_day"] if "quota_day" in job.keys() else None
+    if plan in ("go", "plus", "pro", "max"):
+        release_subscription_quota(int(job["user_id"]), "image", reservation_day)
+    return True
 
 async def deliver_horde_jobs(app):
     with db() as c:
@@ -7163,9 +7175,8 @@ async def maintenance_loop(app):
         await asyncio.sleep(300)
 
 async def post_init(app):
-    # Complete the initial pricing sync BEFORE polling/webhook updates can reach
-    # invoice handlers. This removes the startup race that previously blocked
-    # the first subscription invoice while the background sync was still running.
+    # Admin-only Telegram runtime: retain billing maintenance but never deliver
+    # user-facing image jobs through Telegram.
     try:
         ok, detail = await sync_kaya_catalog(force=True)
         logging.getLogger("drn").info("startup KayaAI price sync: ok=%s %s", ok, detail)
@@ -7174,9 +7185,6 @@ async def post_init(app):
     except Exception:
         logging.getLogger("drn").exception("startup price sync failed")
     app.bot_data["maintenance_task"] = asyncio.create_task(maintenance_loop(app))
-    with db() as c:
-        c.execute("UPDATE horde_jobs SET status='pending' WHERE status='delivering'")
-    app.bot_data["delivery_task"] = asyncio.create_task(horde_delivery_loop(app))
     if AUTO_GATEWAY_ENABLED:
         app.bot_data["verify_task"] = asyncio.create_task(auto_verify_loop(app))
 
@@ -7359,24 +7367,22 @@ def main():
     app = builder.build()
     app.add_error_handler(on_error)
     app.add_handler(TypeHandler(Update, track_all_users), group=-1)
+    # Telegram is only the one-time app-pairing channel plus the private admin console.
+    app.add_handler(CommandHandler("app_pair", app_pair_command, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("admin", admin_panel, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("help_admin", admin_session_required(help_admin_command), filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("start", start, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("app_pair", app_pair_command, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("reset", reset, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("new", reset, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("jobs", jobs_command, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("terms", terms_command, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("backup", admin_session_required(backup_command), filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("health", admin_session_required(health_command), filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("syncprices", admin_session_required(syncprices_command), filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("probeimagecost", admin_session_required(probeimagecost_command), filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("billing_pending", billing_pending_command, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("billing_reconcile", billing_reconcile_command, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CallbackQueryHandler(menu_callback))
-    app.add_handler(MessageHandler((filters.PHOTO | filters.Document.IMAGE) & filters.ChatType.PRIVATE, handle_photo))
-    app.add_handler(MessageHandler(filters.Document.ALL & ~filters.Document.IMAGE & filters.ChatType.PRIVATE, handle_document))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, handle_text))
+    app.add_handler(CommandHandler("billing_pending", admin_session_required(billing_pending_command), filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("billing_reconcile", admin_session_required(billing_reconcile_command), filters=filters.ChatType.PRIVATE))
+    app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^(admin_login|admin(?::|$)|payment:(approve|reject):)"))
+    # Password and other text-based admin prompts are accepted only from ADMIN_ID.
+    app.add_handler(MessageHandler(
+        filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE & filters.User(user_id=ADMIN_ID),
+        handle_text,
+    ))
     print(f"Drn AI v{BOT_VERSION} started...")
     app.run_polling()
 
