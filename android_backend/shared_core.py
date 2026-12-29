@@ -3777,6 +3777,34 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         context.user_data["awaiting_admin_password"] = True
         await q.message.reply_text(t(lang, "admin_pw_prompt"))
+    elif action.startswith("admin:users:page:"):
+        page=int(action.rsplit(":",1)[1]); title,kb=_admin_users_page(page,lang); await q.edit_message_text(title,parse_mode="HTML",reply_markup=kb)
+    elif action == "admin:users:search":
+        context.user_data["admin_user_search_pending"]=True
+        await q.message.reply_text("شناسه عددی، نام یا نام کاربری کاربر را ارسال کن." if lang!="en" else "Send a numeric ID, name or username to search.")
+    elif action.startswith("admin:user:"):
+        uid=int(action.split(":",2)[2]); title,kb=_admin_user_detail(uid,lang)
+        if title is None: await q.answer("کاربر پیدا نشد." if lang!="en" else "User not found.",show_alert=True)
+        else: await q.edit_message_text(title,parse_mode="HTML",reply_markup=kb)
+    elif action == "admin:finance":
+        await q.edit_message_text(_admin_finance_report(lang),parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ پنل مدیریت" if lang!="en" else "↩️ Admin panel",callback_data="admin:refresh")]]))
+    elif action.startswith("admin:payments:page:"):
+        title,kb=_admin_payments_page(int(action.rsplit(":",1)[1]),lang); await q.edit_message_text(title,parse_mode="HTML",reply_markup=kb)
+    elif action == "admin:models":
+        await q.edit_message_text(_admin_models_report(lang),parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("💱 همگام‌سازی قیمت" if lang!="en" else "💱 Sync prices",callback_data="admin:syncprices")],[InlineKeyboardButton("↩️ پنل مدیریت" if lang!="en" else "↩️ Admin panel",callback_data="admin:refresh")]]))
+    elif action == "admin:security":
+        await q.edit_message_text(_admin_security_report(lang),parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ پنل مدیریت" if lang!="en" else "↩️ Admin panel",callback_data="admin:refresh")]]))
+    elif action.startswith("admin:sessions:revoke:"):
+        uid=int(action.rsplit(":",1)[1])
+        with db() as c: count=c.execute("DELETE FROM app_sessions WHERE user_id=?",(uid,)).rowcount
+        _admin_audit(user_id,"revoke_app_sessions",uid,f"revoked={count}")
+        title,kb=_admin_user_detail(uid,lang)
+        await q.edit_message_text((title or "User not found")+f"\n\nRevoked sessions: {count}",parse_mode="HTML",reply_markup=kb)
+    elif action.startswith("admin:wallet:adjust:"):
+        uid=int(action.rsplit(":",1)[1]); context.user_data["admin_wallet_adjust_user"]=uid
+        await q.message.reply_text(("Send: +amount reason or -amount reason (Drn tokens; e.g. +5 goodwill)." if lang=="en" else "مقدار و دلیل را بفرست؛ مثال: +5 هدیه یا -2 اصلاح اشتباه. مقدار برحسب توکن Drn است."))
+    elif action.startswith("admin:audit:page:"):
+        title,kb=_admin_audit_page(int(action.rsplit(":",1)[1]),lang); await q.edit_message_text(title,parse_mode="HTML",reply_markup=kb)
     elif action == "admin:subs" or action.startswith("admin:subs:page:"):
         if user_id != ADMIN_ID or not admin_session_active(user_id): await ask_admin_password(update,context); return
         page=int(action.rsplit(":",1)[1]) if action.startswith("admin:subs:page:") else 0
@@ -5062,6 +5090,42 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 fails_map[update.effective_user.id] = rec
                 await update.effective_message.reply_text(t(lang, "admin_pw_wrong", count=rec["count"]))
         return
+    if context.user_data.get("admin_user_search_pending"):
+        context.user_data["admin_user_search_pending"]=False
+        if update.effective_user.id != ADMIN_ID or not admin_session_active(ADMIN_ID):
+            await update.message.reply_text(t(get_user_lang(update.effective_user.id,context),"admin_denied")); return
+        query=(update.message.text or "").strip()[:80]
+        if not query: await update.message.reply_text("عبارت جست‌وجو خالی است."); return
+        with db() as c:
+            if query.isdigit(): rows=c.execute("SELECT user_id FROM bot_users WHERE user_id=? LIMIT 8",(int(query),)).fetchall()
+            else: rows=c.execute("SELECT user_id FROM bot_users WHERE username LIKE ? OR first_name LIKE ? ORDER BY last_seen DESC LIMIT 8",(f"%{query.lstrip('@')}%",f"%{query}%")).fetchall()
+        if not rows: await update.message.reply_text("کاربری پیدا نشد." if get_user_lang(ADMIN_ID,context)!="en" else "No users found."); return
+        kb=InlineKeyboardMarkup([[InlineKeyboardButton(str(r["user_id"]),callback_data=f"admin:user:{r['user_id']}")] for r in rows]+[[InlineKeyboardButton("↩️ کاربران",callback_data="admin:users:page:0")]])
+        await update.message.reply_text("نتایج جست‌وجو:" if get_user_lang(ADMIN_ID,context)!="en" else "Search results:",reply_markup=kb); return
+    if context.user_data.get("admin_wallet_adjust_user") is not None:
+        target=int(context.user_data.pop("admin_wallet_adjust_user"))
+        if update.effective_user.id != ADMIN_ID or not admin_session_active(ADMIN_ID):
+            await update.message.reply_text(t(get_user_lang(update.effective_user.id,context),"admin_denied")); return
+        raw=(update.message.text or "").strip()
+        m=re.fullmatch(r"([+-])([0-9]+(?:\\.[0-9])?)\\s+(.{3,160})",raw)
+        if not m:
+            context.user_data["admin_wallet_adjust_user"]=target
+            await update.message.reply_text("فرمت نامعتبر است؛ مثال: +5 هدیه یا -2 اصلاح اشتباه."); return
+        delta=int((Decimal(m.group(2))*10).quantize(Decimal("1")))*(1 if m.group(1)=="+" else -1)
+        if delta==0 or abs(delta)>1_000_000:
+            context.user_data["admin_wallet_adjust_user"]=target
+            await update.message.reply_text("مقدار خارج از محدوده است."); return
+        now=datetime.now(timezone.utc).isoformat(); reason=m.group(3).strip()
+        with db() as c:
+            c.execute("INSERT OR IGNORE INTO wallets(user_id) VALUES(?)",(target,))
+            cur=c.execute("UPDATE wallets SET balance_tenths=balance_tenths+? WHERE user_id=? AND balance_tenths+?>=0",(delta,target,delta))
+            if cur.rowcount!=1:
+                context.user_data["admin_wallet_adjust_user"]=target
+                await update.message.reply_text("موجودی برای کسر این مقدار کافی نیست."); return
+            c.execute("INSERT INTO wallet_transactions(user_id,delta_tenths,kind,description,created_at) VALUES(?,?,?,?,?)",(target,delta,"admin_adjustment",reason,now))
+        _admin_audit(ADMIN_ID,"wallet_adjustment",target,f"delta_tenths={delta}; reason={reason}")
+        await update.message.reply_text(f"تغییر موجودی ثبت شد: {delta/10:+.1f} Drn برای کاربر {target}.\nدر دفتر تراکنش و گزارش مدیر ثبت شد.")
+        return
     mode = context.user_data.get("mode")
     if mode not in ("text", "image"):
         await update.message.reply_text(t(get_user_lang(update.effective_user.id, context), "choose_start"))
@@ -5967,6 +6031,17 @@ def admin_session_start(user_id: int):
 def init_admin_db():
     with db() as c:
         c.execute("""
+        CREATE TABLE IF NOT EXISTS admin_audit_log (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            admin_id INTEGER NOT NULL,
+            action TEXT NOT NULL,
+            target_user_id INTEGER,
+            details TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        )
+        """)
+        c.execute("CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit_log(id DESC)")
+        c.execute("""
         CREATE TABLE IF NOT EXISTS chat_history (
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
             provider TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, ts REAL NOT NULL
@@ -6062,14 +6137,146 @@ ADMIN_COMMANDS_HELP = [
 def admin_panel_keyboard(lang="fa"):
     is_en = (lang == "en")
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("📖 Admin Commands Guide" if is_en else "راهنمای 📖 کامل دستورات مدیریت", callback_data="admin:help")],
-        [InlineKeyboardButton("🔄 Refresh Stats" if is_en else "تازه‌سازی 🔄 آمار", callback_data="admin:refresh")],
-        [InlineKeyboardButton("💾 Backup" if is_en else "بک‌آپ 💾 فوری", callback_data="admin:backup")],
+        [InlineKeyboardButton("👥 Users" if is_en else "👥 کاربران", callback_data="admin:users:page:0"),
+         InlineKeyboardButton("💳 Finance" if is_en else "💳 امور مالی", callback_data="admin:finance")],
+        [InlineKeyboardButton("🧾 Payments" if is_en else "🧾 پرداخت‌ها", callback_data="admin:payments:page:0"),
+         InlineKeyboardButton("👑 Subscriptions" if is_en else "👑 اشتراک‌ها", callback_data="admin:subs:page:0")],
+        [InlineKeyboardButton("🧠 Models & pricing" if is_en else "🧠 مدل‌ها و تعرفه", callback_data="admin:models"),
+         InlineKeyboardButton("🔐 App sessions" if is_en else "🔐 نشست‌های اپ", callback_data="admin:security")],
+        [InlineKeyboardButton("📋 Admin audit" if is_en else "📋 گزارش مدیر", callback_data="admin:audit:page:0")],
         [InlineKeyboardButton("🩺 Health" if is_en else "سلامت 🩺 سیستم", callback_data="admin:health"),
-         InlineKeyboardButton("💱 Sync Prices" if is_en else "همگام‌سازی 💱 قیمت", callback_data="admin:syncprices")],
-        [InlineKeyboardButton("👑 Manage Subscriptions" if is_en else "مدیریت اشتراک کاربران 👑", callback_data="admin:subs:page:0")],
+         InlineKeyboardButton("💱 Sync prices" if is_en else "همگام‌سازی قیمت", callback_data="admin:syncprices")],
+        [InlineKeyboardButton("💾 Backup" if is_en else "بک‌آپ فوری", callback_data="admin:backup"),
+         InlineKeyboardButton("📖 Guide" if is_en else "راهنما", callback_data="admin:help")],
         [InlineKeyboardButton(t(lang, "main_menu_btn"), callback_data="home")],
     ])
+
+
+def _admin_audit(admin_id, action, target_user_id=None, details=""):
+    with db() as c:
+        c.execute("INSERT INTO admin_audit_log(admin_id,action,target_user_id,details,created_at) VALUES(?,?,?,?,?)",
+                  (int(admin_id), str(action)[:80], int(target_user_id) if target_user_id is not None else None,
+                   str(details)[:500], datetime.now(timezone.utc).isoformat()))
+
+
+def _admin_users_page(page=0, lang="fa"):
+    page=max(0,int(page)); size=8; offset=page*size
+    with db() as c:
+        total=c.execute("SELECT COUNT(*) FROM bot_users").fetchone()[0]
+        rows=c.execute("""SELECT u.user_id,u.username,u.first_name,s.plan
+            FROM bot_users u LEFT JOIN subscriptions s ON s.user_id=u.user_id AND s.expires_at>?
+            ORDER BY u.last_seen DESC LIMIT ? OFFSET ?""",
+            (datetime.now(timezone.utc).isoformat(),size,offset)).fetchall()
+    buttons=[]
+    for r in rows:
+        label=(r["first_name"] or r["username"] or str(r["user_id"]))[:20]
+        buttons.append([InlineKeyboardButton(f"{label} · {(r['plan'] or 'FREE').upper()} · {r['user_id']}", callback_data=f"admin:user:{r['user_id']}")])
+    nav=[]
+    if page: nav.append(InlineKeyboardButton("⬅️ قبلی" if lang!="en" else "⬅️ Previous",callback_data=f"admin:users:page:{page-1}"))
+    if offset+size<total: nav.append(InlineKeyboardButton("بعدی ➡️" if lang!="en" else "Next ➡️",callback_data=f"admin:users:page:{page+1}"))
+    if nav: buttons.append(nav)
+    buttons.append([InlineKeyboardButton("🔎 جست‌وجوی کاربر" if lang!="en" else "🔎 Search user",callback_data="admin:users:search")])
+    buttons.append([InlineKeyboardButton("↩️ پنل مدیریت" if lang!="en" else "↩️ Admin panel",callback_data="admin:refresh")])
+    title=(f"👥 <b>Users</b> · {total}\nPage {page+1}" if lang=="en" else f"👥 <b>مدیریت کاربران</b> · {total} کاربر\nصفحه {page+1}")
+    return title,InlineKeyboardMarkup(buttons)
+
+
+def _admin_user_detail(user_id, lang="fa"):
+    uid=int(user_id)
+    with db() as c:
+        u=c.execute("SELECT user_id,username,first_name,first_seen,last_seen FROM bot_users WHERE user_id=?",(uid,)).fetchone()
+        w=c.execute("SELECT balance_tenths,purchased_tenths,spent_tenths FROM wallets WHERE user_id=?",(uid,)).fetchone()
+        sub=c.execute("SELECT plan,expires_at FROM subscriptions WHERE user_id=?",(uid,)).fetchone()
+        sessions=c.execute("SELECT COUNT(*) FROM app_sessions WHERE user_id=?",(uid,)).fetchone()[0]
+        usage=c.execute("SELECT COUNT(*),SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END) FROM usage WHERE user_id=?",(uid,)).fetchone()
+        tx=c.execute("SELECT delta_tenths,kind,description,created_at FROM wallet_transactions WHERE user_id=? ORDER BY id DESC LIMIT 5",(uid,)).fetchall()
+    if not u: return None,None
+    balance=float(w["balance_tenths"])/10 if w else 0.0
+    plan=(sub["plan"].upper() if sub else "FREE")
+    expiry=(sub["expires_at"][:10] if sub else "—")
+    title=(f"👤 <b>User profile</b>\nID: <code>{uid}</code>\nName: {html_escape(u['first_name'] or '—')}\nUsername: {html_escape('@'+u['username'] if u['username'] else '—')}\nPlan: <b>{plan}</b> · {html_escape(expiry)}\nWallet: <b>{balance:,.1f} Drn</b>\nPurchased: {float(w['purchased_tenths'])/10 if w else 0:.1f} · Spent: {float(w['spent_tenths'])/10 if w else 0:.1f}\nApp sessions: {sessions}\nRequests: {usage[0] or 0} · Successful: {usage[1] or 0}" if lang=="en" else f"👤 <b>پروفایل کاربر</b>\nشناسه: <code>{uid}</code>\nنام: {html_escape(u['first_name'] or '—')}\nنام کاربری: {html_escape('@'+u['username'] if u['username'] else '—')}\nاشتراک: <b>{plan}</b> · {html_escape(expiry)}\nکیف پول: <b>{balance:,.1f} توکن Drn</b>\nخریداری‌شده: {float(w['purchased_tenths'])/10 if w else 0:.1f} · مصرف‌شده: {float(w['spent_tenths'])/10 if w else 0:.1f}\nنشست‌های اپ: {sessions}\nدرخواست‌ها: {usage[0] or 0} · موفق: {usage[1] or 0}")
+    if tx:
+        title += "\n\n" + ("Recent wallet transactions:" if lang=="en" else "تراکنش‌های اخیر کیف پول:")
+        for item in tx:
+            title += f"\n• {float(item['delta_tenths'])/10:+.1f} · {html_escape(item['kind'])} · {html_escape((item['description'] or '')[:55])}"
+    buttons=[
+        [InlineKeyboardButton("➕/➖ Wallet adjustment" if lang=="en" else "➕/➖ اصلاح کیف پول",callback_data=f"admin:wallet:adjust:{uid}")],
+        [InlineKeyboardButton("🔐 Revoke app sessions" if lang=="en" else "🔐 ابطال نشست‌های اپ",callback_data=f"admin:sessions:revoke:{uid}")],
+        [InlineKeyboardButton("👑 Subscription" if lang=="en" else "👑 مدیریت اشتراک",callback_data=f"admin:subuser:{uid}")],
+        [InlineKeyboardButton("↩️ Users" if lang=="en" else "↩️ فهرست کاربران",callback_data="admin:users:page:0")],
+    ]
+    return title,InlineKeyboardMarkup(buttons)
+
+
+def _admin_finance_report(lang="fa"):
+    with db() as c:
+        w=c.execute("SELECT COUNT(*),COALESCE(SUM(balance_tenths),0),COALESCE(SUM(purchased_tenths),0),COALESCE(SUM(spent_tenths),0) FROM wallets").fetchone()
+        p=c.execute("SELECT status,COUNT(*),COALESCE(SUM(amount_rial),0) FROM payment_requests GROUP BY status").fetchall()
+        ledger=c.execute("SELECT COUNT(*),COALESCE(SUM(sale_tenths),0),COALESCE(SUM(profit_tenths),0),COALESCE(SUM(provider_cost_toman),0) FROM paid_ledger").fetchone()
+        pending=c.execute("SELECT COUNT(*) FROM billing_reconciliations WHERE status='pending'").fetchone()[0]
+    lines=["💳 <b>Finance overview</b>" if lang=="en" else "💳 <b>گزارش مالی</b>",
+           f"Wallets: {w[0]} · Balance: {float(w[1])/10:,.1f} Drn" if lang=="en" else f"کیف پول‌ها: {w[0]} · مجموع موجودی: {float(w[1])/10:,.1f} توکن",
+           f"Purchased: {float(w[2])/10:,.1f} · Spent: {float(w[3])/10:,.1f} Drn" if lang=="en" else f"خرید: {float(w[2])/10:,.1f} · مصرف: {float(w[3])/10:,.1f} توکن",
+           f"Ledger rows: {ledger[0]} · Sales: {float(ledger[1])/10:,.1f} · Profit: {float(ledger[2])/10:,.1f} · Provider cost: {float(ledger[3]):,.0f} Toman" if lang=="en" else f"دفتر مصرف: {ledger[0]} ردیف · فروش: {float(ledger[1])/10:,.1f} · سود: {float(ledger[2])/10:,.1f} · هزینه سرویس‌دهنده: {float(ledger[3]):,.0f} تومان",
+           f"Pending billing reconciliation: {pending}" if lang=="en" else f"موارد تطبیق مالی باز: {pending}"]
+    for status,count,amount in p:
+        lines.append(f"• {html_escape(status)}: {count} · {int(amount):,} Rial")
+    return "\n".join(lines)
+
+
+def _admin_payments_page(page=0,lang="fa"):
+    page=max(0,int(page)); size=8; offset=page*size
+    with db() as c:
+        total=c.execute("SELECT COUNT(*) FROM payment_requests").fetchone()[0]
+        rows=c.execute("SELECT id,user_id,amount_rial,tokens,status,created_at,COALESCE(plan,'') AS plan FROM payment_requests ORDER BY id DESC LIMIT ? OFFSET ?",(size,offset)).fetchall()
+    lines=["🧾 <b>Payments</b>" if lang=="en" else "🧾 <b>پرداخت‌ها</b>"]
+    for r in rows:
+        lines.append(f"#{r['id']} · user <code>{r['user_id']}</code> · {int(r['amount_rial']):,} Rial · {html_escape(r['status'])} · {html_escape(r['plan'] or (str(r['tokens'])+' tokens'))}")
+    buttons=[]; nav=[]
+    if page: nav.append(InlineKeyboardButton("⬅️",callback_data=f"admin:payments:page:{page-1}"))
+    if offset+size<total: nav.append(InlineKeyboardButton("➡️",callback_data=f"admin:payments:page:{page+1}"))
+    if nav: buttons.append(nav)
+    buttons.append([InlineKeyboardButton("↩️ پنل مدیریت" if lang!="en" else "↩️ Admin panel",callback_data="admin:refresh")])
+    return "\n\n".join(lines)+f"\n\n{total} records · page {page+1}",InlineKeyboardMarkup(buttons)
+
+
+def _admin_models_report(lang="fa"):
+    with db() as c:
+        tx=c.execute("SELECT COUNT(*),MAX(synced_at) FROM kaya_model_rates").fetchone()
+        im=c.execute("SELECT COUNT(*),MAX(synced_at) FROM kaya_image_model_rates WHERE unit_price_toman>0 OR unit_price_credits>0").fetchone()
+        ps=c.execute("SELECT status,synced_at,model_count,detail FROM kaya_price_sync WHERE id=1").fetchone()
+        fx=c.execute("SELECT toman_per_credit,status,synced_at FROM kaya_credit_fx WHERE id=1").fetchone()
+        providers=c.execute("SELECT provider,COUNT(*) FROM usage GROUP BY provider ORDER BY COUNT(*) DESC").fetchall()
+    lines=["🧠 <b>Models & pricing</b>" if lang=="en" else "🧠 <b>مدل‌ها و تعرفه‌ها</b>",
+           f"Text priced: {tx[0]} · Image priced: {im[0]}" if lang=="en" else f"مدل متنی قیمت‌دار: {tx[0]} · مدل تصویری قیمت‌دار: {im[0]}",
+           f"Catalog sync: {html_escape(ps['status'] if ps else 'never')} · {html_escape(ps['synced_at'] if ps else '—')}" if lang=="en" else f"وضعیت همگام‌سازی: {html_escape(ps['status'] if ps else 'هرگز')} · {html_escape(ps['synced_at'] if ps else '—')}",
+           f"Credit FX: {float(fx['toman_per_credit']):,.2f} Toman ({html_escape(fx['status'])})" if fx else "Credit FX: unavailable"]
+    lines.append("Providers by usage:" if lang=="en" else "سرویس‌دهنده‌ها بر اساس مصرف:")
+    lines.extend(f"• {html_escape(str(p[0]))}: {p[1]}" for p in providers)
+    return "\n".join(lines)
+
+
+def _admin_security_report(lang="fa"):
+    with db() as c:
+        active=c.execute("SELECT COUNT(*) FROM app_sessions").fetchone()[0]
+        paired=c.execute("SELECT COUNT(*) FROM app_pair_codes WHERE expires_at>?",(datetime.now(timezone.utc).isoformat(),)).fetchone()[0]
+        attempts=c.execute("SELECT COUNT(*) FROM app_pair_attempts WHERE blocked_until>?",(datetime.now(timezone.utc).isoformat(),)).fetchone()[0] if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_pair_attempts'").fetchone() else 0
+    return (f"🔐 <b>App security</b>\nActive app sessions: {active}\nUnexpired pairing codes: {paired}\nBlocked pairing IP windows: {attempts}" if lang=="en" else f"🔐 <b>امنیت اپ</b>\nنشست‌های فعال اپ: {active}\nکدهای ورود معتبر: {paired}\nمحدودیت‌های فعال تلاش ورود: {attempts}")
+
+
+def _admin_audit_page(page=0,lang="fa"):
+    page=max(0,int(page)); size=8
+    with db() as c:
+        rows=c.execute("SELECT admin_id,action,target_user_id,details,created_at FROM admin_audit_log ORDER BY id DESC LIMIT ? OFFSET ?",(size,page*size)).fetchall()
+        total=c.execute("SELECT COUNT(*) FROM admin_audit_log").fetchone()[0]
+    lines=["📋 <b>Admin audit log</b>" if lang=="en" else "📋 <b>گزارش فعالیت مدیر</b>"]
+    for r in rows: lines.append(f"• {html_escape(r['created_at'][:19])} · {html_escape(r['action'])} · user={r['target_user_id'] or '—'} · {html_escape(r['details'][:90])}")
+    buttons=[]; nav=[]
+    if page: nav.append(InlineKeyboardButton("⬅️",callback_data=f"admin:audit:page:{page-1}"))
+    if (page+1)*size<total: nav.append(InlineKeyboardButton("➡️",callback_data=f"admin:audit:page:{page+1}"))
+    if nav: buttons.append(nav)
+    buttons.append([InlineKeyboardButton("↩️ پنل مدیریت" if lang!="en" else "↩️ Admin panel",callback_data="admin:refresh")])
+    return "\n\n".join(lines),InlineKeyboardMarkup(buttons)
 
 
 def _admin_subscription_list(page=0, lang="fa"):
