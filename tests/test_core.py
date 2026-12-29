@@ -159,6 +159,8 @@ class AdminConsoleTests(unittest.TestCase):
             self.assertTrue(title)
             actual = {button.callback_data for row in keyboard.inline_keyboard for button in row}
             self.assertTrue(callbacks.issubset(actual), section)
+        with self.assertRaises(ValueError):
+            bot._admin_section_view("missing", "en")
 
     def test_admin_language_toggle_is_session_protected(self):
         import inspect
