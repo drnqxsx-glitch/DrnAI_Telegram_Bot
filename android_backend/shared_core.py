@@ -3227,10 +3227,8 @@ def release_subscription_quota(user_id: int, kind: str, reservation_day=None):
 def subscription_set_plan(user_id: int, plan: str, days=30, preserve_expiry=False, conn=None):
     if plan not in ("go", "plus", "pro", "max"):
         raise ValueError("Invalid subscription plan")
-
     now = datetime.now(timezone.utc)
     now_value = now.isoformat()
-
     if conn is None:
         with db() as owned:
             return subscription_set_plan(user_id, plan, days, preserve_expiry, conn=owned)
@@ -3239,55 +3237,38 @@ def subscription_set_plan(user_id: int, plan: str, days=30, preserve_expiry=Fals
         "SELECT plan, starts_at, expires_at FROM subscriptions WHERE user_id=?",
         (int(user_id),)
     ).fetchone()
-
-        if row:
-            try:
-                old_exp = datetime.fromisoformat(
-                    str(row["expires_at"]).replace("Z", "+00:00")
-                )
-                if old_exp.tzinfo is None:
-                    old_exp = old_exp.replace(tzinfo=timezone.utc)
-                active = old_exp > now
-            except Exception:
-                active = False
-        else:
+    if row:
+        try:
+            old_exp = datetime.fromisoformat(str(row["expires_at"]).replace("Z", "+00:00"))
+            if old_exp.tzinfo is None:
+                old_exp = old_exp.replace(tzinfo=timezone.utc)
+            active = old_exp > now
+        except Exception:
             active = False
-
-        # Administrator changes an active subscription's tier without
-        # changing either date or any wallet/subscription grant balance.
-        if preserve_expiry and row and active:
-            c.execute(
-                "UPDATE subscriptions SET plan=?, updated_at=? WHERE user_id=?",
-                (plan, now_value, int(user_id))
-            )
-            return
-
-        # Normal user purchase/renewal behavior.
-        start = now
-        original_start = now_value
-
-        if row and active and str(row["plan"]) == plan:
-            start = old_exp
-            original_start = row["starts_at"] or now_value
-
-        expiry = start + timedelta(days=int(days))
-
-        c.execute(
-            "INSERT INTO subscriptions "
-            "(user_id,plan,starts_at,expires_at,nsfw_enabled,"
-            "nsfw_text_locked,nsfw_image_locked,web_search_enabled,updated_at) "
-            "VALUES(?,?,?,?,1,1,1,0,?) "
-            "ON CONFLICT(user_id) DO UPDATE SET "
-            "plan=excluded.plan, starts_at=excluded.starts_at, "
-            "expires_at=excluded.expires_at, nsfw_enabled=1, "
-            "nsfw_text_locked=1, nsfw_image_locked=1, "
-            "web_search_enabled=0, updated_at=excluded.updated_at",
-            (
-                int(user_id), plan, original_start,
-                expiry.isoformat(), now_value
-            )
-        )
-
+    else:
+        active = False
+    if preserve_expiry and row and active:
+        c.execute("UPDATE subscriptions SET plan=?, updated_at=? WHERE user_id=?",
+                  (plan, now_value, int(user_id)))
+        return
+    start = now
+    original_start = now_value
+    if row and active and str(row["plan"]) == plan:
+        start = old_exp
+        original_start = row["starts_at"] or now_value
+    expiry = start + timedelta(days=int(days))
+    c.execute(
+        "INSERT INTO subscriptions "
+        "(user_id,plan,starts_at,expires_at,nsfw_enabled,"
+        "nsfw_text_locked,nsfw_image_locked,web_search_enabled,updated_at) "
+        "VALUES(?,?,?,?,1,1,1,0,?) "
+        "ON CONFLICT(user_id) DO UPDATE SET "
+        "plan=excluded.plan, starts_at=excluded.starts_at, "
+        "expires_at=excluded.expires_at, nsfw_enabled=1, "
+        "nsfw_text_locked=1, nsfw_image_locked=1, "
+        "web_search_enabled=0, updated_at=excluded.updated_at",
+        (int(user_id), plan, original_start, expiry.isoformat(), now_value)
+    )
 
 
 def subscription_grant_tenths(plan: str) -> int:
