@@ -2659,11 +2659,17 @@ async def image_generate(prompt: str, model: str = "", user_id=None, chat_id=Non
         if not job_id:
             raise RuntimeError("شناسه درخواست تصویر از AI Horde دریافت نشد.")
         if user_id is not None and chat_id is not None:
-            save_horde_job(job_id, user_id, chat_id, model, prompt)
+            save_horde_job(job_id, user_id, chat_id, model, prompt,
+                           current_subscription_plan(int(user_id)), tehran_day())
         deadline = time.monotonic() + HORDE_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             await asyncio.sleep(max(2, HORDE_POLL_SECONDS))
-            state = await horde_check_job(job_id)
+            try:
+                state = await horde_check_job(job_id)
+            except Exception as exc:
+                # The provider accepted the job; a polling outage is not a failed generation.
+                # Keep the job and its quota reservation pending for later reconciliation.
+                raise HordePendingError(job_id, "ارتباط موقت با سرویس قطع شد؛ درخواست در صف باقی مانده است. شناسه: " + str(job_id)) from exc
             if state["state"] == "faulted":
                 detail = state.get("detail", "علت نامشخص")
                 finish_horde_job(job_id, "error", detail)
