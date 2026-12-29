@@ -99,7 +99,7 @@ class SharedCoreIntegration(unittest.TestCase):
     def test_bot_entrypoint_uses_shared_core(self):
         self.assertTrue(bot.__file__.replace("\\", "/").endswith("android_backend/shared_core.py"))
         self.assertEqual(bot.BOT_VERSION, "4.1.40")
-        self.assertEqual(bot.BOT_RELEASE_VERSION, "4.1.42")
+        self.assertEqual(bot.BOT_RELEASE_VERSION, "4.1.43")
 
     def test_kaya_catalog_404_is_optional_only_for_pagination(self):
         base = "https://kayaai.ir/models"
@@ -134,6 +134,39 @@ class SharedCoreIntegration(unittest.TestCase):
 
 
 class AdminConsoleTests(unittest.TestCase):
+    def test_admin_home_is_compact_and_bilingual(self):
+        fa = bot.admin_panel_keyboard("fa").inline_keyboard
+        en = bot.admin_panel_keyboard("en").inline_keyboard
+        self.assertEqual(len(fa), 4)
+        self.assertEqual(len(en), 4)
+        fa_callbacks = [button.callback_data for row in fa for button in row]
+        en_callbacks = [button.callback_data for row in en for button in row]
+        self.assertIn("admin:section:users", fa_callbacks)
+        self.assertIn("admin:section:finance", fa_callbacks)
+        self.assertIn("admin:section:ai", fa_callbacks)
+        self.assertIn("admin:section:system", fa_callbacks)
+        self.assertIn("admin:lang:toggle", en_callbacks)
+
+    def test_admin_sections_route_to_real_existing_operations(self):
+        expected = {
+            "users": {"admin:users:search", "admin:users:page:0"},
+            "finance": {"admin:finance", "admin:payments:page:0", "admin:subs:page:0", "admin:audit:page:0"},
+            "ai": {"admin:models", "admin:syncprices"},
+            "system": {"admin:security", "admin:health", "admin:backup", "admin:help"},
+        }
+        for section, callbacks in expected.items():
+            title, keyboard = bot._admin_section_view(section, "fa")
+            self.assertTrue(title)
+            actual = {button.callback_data for row in keyboard.inline_keyboard for button in row}
+            self.assertTrue(callbacks.issubset(actual), section)
+
+    def test_admin_language_toggle_is_session_protected(self):
+        import inspect
+        source = inspect.getsource(bot.menu_callback)
+        self.assertIn('action == "admin:lang:toggle"', source)
+        self.assertIn("set_user_lang(user_id, chosen_lang, context)", source)
+        self.assertIn("not admin_session_active(user_id)", source)
+
     def test_admin_audit_log_is_persisted(self):
         bot._admin_audit(7, "test_action", 812399, "safe test detail")
         with bot.db() as c:
