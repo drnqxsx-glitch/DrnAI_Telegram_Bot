@@ -5107,7 +5107,7 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if update.effective_user.id != ADMIN_ID or not admin_session_active(ADMIN_ID):
             await update.message.reply_text(t(get_user_lang(update.effective_user.id,context),"admin_denied")); return
         raw=(update.message.text or "").strip()
-        m=re.fullmatch(r"([+-])([0-9]+(?:\\.[0-9])?)\\s+(.{3,160})",raw)
+        m=re.fullmatch(r"([+-])([0-9]+(?:\.[0-9])?)\s+(.{3,160})",raw)
         if not m:
             context.user_data["admin_wallet_adjust_user"]=target
             await update.message.reply_text("فرمت نامعتبر است؛ مثال: +5 هدیه یا -2 اصلاح اشتباه."); return
