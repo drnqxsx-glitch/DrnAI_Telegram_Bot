@@ -144,7 +144,6 @@ class AdminConsoleTests(unittest.TestCase):
         bot.wallet_add_tokens(812398, 12, "test seed", kind="gift")
         title, keyboard = bot._admin_user_detail(812398, "fa")
         self.assertIsNone(title)
-        bot.track_test_user = None
         now = __import__("time").time()
         with bot.db() as c:
             c.execute("INSERT OR REPLACE INTO bot_users(user_id,username,first_name,first_seen,last_seen) VALUES(?,?,?,?,?)",
