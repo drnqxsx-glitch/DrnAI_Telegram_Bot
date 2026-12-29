@@ -99,7 +99,7 @@ class SharedCoreIntegration(unittest.TestCase):
     def test_bot_entrypoint_uses_shared_core(self):
         self.assertTrue(bot.__file__.replace("\\", "/").endswith("android_backend/shared_core.py"))
         self.assertEqual(bot.BOT_VERSION, "4.1.40")
-        self.assertEqual(bot.BOT_RELEASE_VERSION, "4.1.41")
+        self.assertEqual(bot.BOT_RELEASE_VERSION, "4.1.42")
 
     def test_kaya_catalog_404_is_optional_only_for_pagination(self):
         base = "https://kayaai.ir/models"
@@ -131,6 +131,41 @@ class SharedCoreIntegration(unittest.TestCase):
         source = inspect.getsource(bot.menu_callback)
         self.assertIn('if user_id != ADMIN_ID:', source)
         self.assertIn('not admin_session_active(user_id)', source)
+
+
+class AdminConsoleTests(unittest.TestCase):
+    def test_admin_audit_log_is_persisted(self):
+        bot._admin_audit(7, "test_action", 812399, "safe test detail")
+        with bot.db() as c:
+            row = c.execute("SELECT admin_id,action,target_user_id,details FROM admin_audit_log ORDER BY id DESC LIMIT 1").fetchone()
+        self.assertEqual(tuple(row), (7, "test_action", 812399, "safe test detail"))
+
+    def test_admin_reports_render_from_database(self):
+        bot.wallet_add_tokens(812398, 12, "test seed", kind="gift")
+        title, keyboard = bot._admin_user_detail(812398, "fa")
+        self.assertIsNone(title)
+        bot.track_test_user = None
+        now = __import__("time").time()
+        with bot.db() as c:
+            c.execute("INSERT OR REPLACE INTO bot_users(user_id,username,first_name,first_seen,last_seen) VALUES(?,?,?,?,?)",
+                      (812398, "admin_test", "Admin Test", now, now))
+        title, keyboard = bot._admin_user_detail(812398, "fa")
+        self.assertIn("پروفایل کاربر", title)
+        self.assertIn("کیف پول", title)
+        self.assertIn("گزارش مالی", bot._admin_finance_report("fa"))
+        self.assertIn("مدل‌ها", bot._admin_models_report("fa"))
+        self.assertIn("امنیت اپ", bot._admin_security_report("fa"))
+
+    def test_admin_console_actions_are_session_gated(self):
+        import inspect
+        source = inspect.getsource(bot.menu_callback)
+        for action in ("admin:users:page:", "admin:finance", "admin:payments:page:",
+                       "admin:models", "admin:security", "admin:audit:page:",
+                       "admin:wallet:adjust:", "admin:sessions:revoke:"):
+            self.assertIn(action, source)
+        self.assertIn("if user_id != ADMIN_ID:", source)
+        self.assertIn("not admin_session_active(user_id)", source)
+
 
 if __name__ == "__main__":
     unittest.main()
