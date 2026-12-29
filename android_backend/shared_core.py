@@ -391,27 +391,27 @@ def _zarinpal_endpoints():
     )
 
 def credit_gateway_payment(req_id: int, ref_id: str) -> bool:
-    """Mark an invoice approved and credit the wallet, exactly once."""
+    """Atomically approve an invoice and apply its wallet/subscription grant exactly once."""
     now = datetime.now(timezone.utc).isoformat()
     with db() as c:
-        req = c.execute("SELECT user_id, tokens, COALESCE(plan,'') AS plan, COALESCE(wallet_tenths,0) AS wallet_tenths FROM payment_requests WHERE id=?", (req_id,)).fetchone()
-        cur = c.execute("UPDATE payment_requests SET status='approved', reference=?, reviewed_at=? WHERE id=? AND status!='approved'",
+        req = c.execute("SELECT user_id,tokens,COALESCE(plan,'') AS plan,COALESCE(wallet_tenths,0) AS wallet_tenths FROM payment_requests WHERE id=?", (req_id,)).fetchone()
+        if not req:
+            return False
+        cur = c.execute("UPDATE payment_requests SET status='approved',reference=?,reviewed_at=? WHERE id=? AND status!='approved'",
                         (f"ZP:{ref_id}", now, req_id))
-        if not req or cur.rowcount != 1:
+        if cur.rowcount != 1:
             return False
         uid = int(req["user_id"])
-        if req["plan"] in ("go", "plus", "pro", "max"):
-            # Subscription activation is handled after the transaction below.
-            pass
+        if req["plan"] in ("go","plus","pro","max"):
+            credit_subscription_purchase(uid, req["plan"], req_id, now,
+                                          wallet_tenths=req["wallet_tenths"], conn=c)
         else:
             tenths = int(req["tokens"]) * 10
             c.execute("INSERT OR IGNORE INTO wallets(user_id) VALUES(?)", (uid,))
-            c.execute("UPDATE wallets SET balance_tenths=balance_tenths+?, purchased_tenths=purchased_tenths+? WHERE user_id=?",
-                      (tenths, tenths, uid))
+            c.execute("UPDATE wallets SET balance_tenths=balance_tenths+?,purchased_tenths=purchased_tenths+? WHERE user_id=?",
+                      (tenths,tenths,uid))
             c.execute("INSERT INTO wallet_transactions(user_id,delta_tenths,kind,description,created_at) VALUES(?,?,?,?,?)",
-                      (uid, tenths, "purchase", f"پرداخت خودکار #{req_id} (Ref:{ref_id})", now))
-    if req["plan"] in ("go", "plus", "pro", "max"):
-        credit_subscription_purchase(uid, req["plan"], req_id, now, wallet_tenths=req["wallet_tenths"])
+                      (uid,tenths,"purchase",f"پرداخت خودکار #{req_id} (Ref:{ref_id})",now))
     return True
 
 async def auto_verify_payments(app):
@@ -1949,6 +1949,10 @@ def model_usage_summary(user_id):
 
 def save_horde_job(job_id, user_id, chat_id, model, prompt, quota_plan=None, quota_day=None):
     """Persist a provider job without ever resetting an existing terminal state."""
+    if quota_plan is None:
+        quota_plan = current_subscription_plan(int(user_id))
+    if quota_day is None:
+        quota_day = tehran_day()
     with db() as c:
         c.execute("""INSERT INTO horde_jobs
             (job_id,user_id,chat_id,model,prompt,created_at,status,quota_plan,quota_day)
@@ -1962,8 +1966,9 @@ def pending_horde_jobs(user_id):
         return c.execute("SELECT * FROM horde_jobs WHERE user_id=? AND status='pending' ORDER BY created_at", (user_id,)).fetchall()
 
 def finish_horde_job(job_id, status, detail=''):
+    """Finalize a claimed or pending job once; delivery workers claim as 'delivering'."""
     with db() as c:
-        cur = c.execute("UPDATE horde_jobs SET status=? WHERE job_id=? AND status='pending'",
+        cur = c.execute("UPDATE horde_jobs SET status=? WHERE job_id=? AND status IN ('pending','delivering')",
                         (str(status), str(job_id)))
         if cur.rowcount == 1:
             c.execute("UPDATE usage SET status=?, detail=? WHERE provider='horde' AND kind='image' AND detail=?",
@@ -3219,18 +3224,21 @@ def release_subscription_quota(user_id: int, kind: str, reservation_day=None):
         )
 
 
-def subscription_set_plan(user_id: int, plan: str, days=30, preserve_expiry=False):
+def subscription_set_plan(user_id: int, plan: str, days=30, preserve_expiry=False, conn=None):
     if plan not in ("go", "plus", "pro", "max"):
         raise ValueError("Invalid subscription plan")
 
     now = datetime.now(timezone.utc)
     now_value = now.isoformat()
 
-    with db() as c:
-        row = c.execute(
-            "SELECT plan, starts_at, expires_at FROM subscriptions WHERE user_id=?",
-            (int(user_id),)
-        ).fetchone()
+    if conn is None:
+        with db() as owned:
+            return subscription_set_plan(user_id, plan, days, preserve_expiry, conn=owned)
+    c = conn
+    row = c.execute(
+        "SELECT plan, starts_at, expires_at FROM subscriptions WHERE user_id=?",
+        (int(user_id),)
+    ).fetchone()
 
         if row:
             try:
@@ -3290,25 +3298,24 @@ def subscription_grant_tenths(plan: str) -> int:
     return toman_to_wallet_tenths(Decimal(SUBSCRIPTION_PRICES_TOMAN[plan]) * multiplier)
 
 
-def credit_subscription_purchase(user_id: int, plan: str, payment_id: int, created_at=None, wallet_tenths=None) -> int:
-    """Idempotently credit the exact token amount recorded on the invoice, then activate the tier."""
-    # Freeze the grant at invoice creation: changing TOKEN_PRICE_RIAL later must not
-    # alter a customer's paid entitlement. Legacy invoices with zero snapshot fall back safely.
+def credit_subscription_purchase(user_id: int, plan: str, payment_id: int, created_at=None, wallet_tenths=None, conn=None) -> int:
+    """Idempotently grant wallet credit and activate subscription in the same transaction."""
     tenths = int(wallet_tenths or 0)
     if tenths <= 0:
         tenths = subscription_grant_tenths(plan)
     now = created_at or datetime.now(timezone.utc).isoformat()
-    with db() as c:
-        cur = c.execute("INSERT OR IGNORE INTO subscription_grants(payment_id,user_id,plan,wallet_tenths,created_at) VALUES(?,?,?,?,?)",
-                        (int(payment_id), int(user_id), plan, int(tenths), now))
-        if cur.rowcount == 1:
-            c.execute("INSERT OR IGNORE INTO wallets(user_id) VALUES(?)", (int(user_id),))
-            c.execute("UPDATE wallets SET balance_tenths=balance_tenths+?,purchased_tenths=purchased_tenths+? WHERE user_id=?",
-                      (int(tenths), int(tenths), int(user_id)))
-            c.execute("INSERT INTO wallet_transactions(user_id,delta_tenths,kind,description,created_at) VALUES(?,?,?,?,?)",
-                      (int(user_id), int(tenths), "subscription", f"اعتبار اشتراک {plan.upper()} · فاکتور #{int(payment_id)}", now))
-    # Activation is safe to repeat; token credit is guarded by subscription_grants.
-    subscription_set_plan(int(user_id), plan, SUBSCRIPTION_DAYS)
+    if conn is None:
+        with db() as owned:
+            return credit_subscription_purchase(user_id, plan, payment_id, now, tenths, conn=owned)
+    cur = conn.execute("INSERT OR IGNORE INTO subscription_grants(payment_id,user_id,plan,wallet_tenths,created_at) VALUES(?,?,?,?,?)",
+                       (int(payment_id), int(user_id), plan, int(tenths), now))
+    if cur.rowcount == 1:
+        conn.execute("INSERT OR IGNORE INTO wallets(user_id) VALUES(?)", (int(user_id),))
+        conn.execute("UPDATE wallets SET balance_tenths=balance_tenths+?,purchased_tenths=purchased_tenths+? WHERE user_id=?",
+                     (int(tenths), int(tenths), int(user_id)))
+        conn.execute("INSERT INTO wallet_transactions(user_id,delta_tenths,kind,description,created_at) VALUES(?,?,?,?,?)",
+                     (int(user_id), int(tenths), "subscription", f"اعتبار اشتراک {plan.upper()} · فاکتور #{int(payment_id)}", now))
+    subscription_set_plan(int(user_id), plan, SUBSCRIPTION_DAYS, conn=conn)
     return int(tenths)
 
 
