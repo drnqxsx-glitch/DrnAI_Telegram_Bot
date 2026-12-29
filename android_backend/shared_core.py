@@ -3777,6 +3777,20 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         context.user_data["awaiting_admin_password"] = True
         await q.message.reply_text(t(lang, "admin_pw_prompt"))
+    elif action == "admin:lang:toggle":
+        chosen_lang = "en" if lang != "en" else "fa"
+        set_user_lang(user_id, chosen_lang, context)
+        await q.answer("English selected" if chosen_lang == "en" else "زبان فارسی انتخاب شد")
+        await q.edit_message_text(_admin_stats_text(lang=chosen_lang), parse_mode="HTML",
+                                  reply_markup=admin_panel_keyboard(lang=chosen_lang))
+    elif action.startswith("admin:section:"):
+        section = action.rsplit(":", 1)[1]
+        try:
+            title, keyboard = _admin_section_view(section, lang)
+        except ValueError:
+            await q.answer("Unknown section" if lang == "en" else "بخش نامعتبر است", show_alert=True)
+            return
+        await q.edit_message_text(title, parse_mode="HTML", reply_markup=keyboard)
     elif action.startswith("admin:users:page:"):
         page=int(action.rsplit(":",1)[1]); title,kb=_admin_users_page(page,lang); await q.edit_message_text(title,parse_mode="HTML",reply_markup=kb)
     elif action == "admin:users:search":
@@ -6135,22 +6149,49 @@ ADMIN_COMMANDS_HELP = [
 ]
 
 def admin_panel_keyboard(lang="fa"):
-    is_en = (lang == "en")
+    """Compact admin home with four clear bilingual sections."""
+    is_en = lang == "en"
+    labels = (("👥 Users", "💳 Finance", "🧠 AI & pricing", "🔐 Security & system")
+              if is_en else ("👥 کاربران", "💳 مالی", "🧠 هوش مصنوعی و تعرفه", "🔐 امنیت و سیستم"))
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton("👥 Users" if is_en else "👥 کاربران", callback_data="admin:users:page:0"),
-         InlineKeyboardButton("💳 Finance" if is_en else "💳 امور مالی", callback_data="admin:finance")],
-        [InlineKeyboardButton("🧾 Payments" if is_en else "🧾 پرداخت‌ها", callback_data="admin:payments:page:0"),
-         InlineKeyboardButton("👑 Subscriptions" if is_en else "👑 اشتراک‌ها", callback_data="admin:subs:page:0")],
-        [InlineKeyboardButton("🧠 Models & pricing" if is_en else "🧠 مدل‌ها و تعرفه", callback_data="admin:models"),
-         InlineKeyboardButton("🔐 App sessions" if is_en else "🔐 نشست‌های اپ", callback_data="admin:security")],
-        [InlineKeyboardButton("📋 Admin audit" if is_en else "📋 گزارش مدیر", callback_data="admin:audit:page:0")],
-        [InlineKeyboardButton("🩺 Health" if is_en else "سلامت 🩺 سیستم", callback_data="admin:health"),
-         InlineKeyboardButton("💱 Sync prices" if is_en else "همگام‌سازی قیمت", callback_data="admin:syncprices")],
-        [InlineKeyboardButton("💾 Backup" if is_en else "بک‌آپ فوری", callback_data="admin:backup"),
-         InlineKeyboardButton("📖 Guide" if is_en else "راهنما", callback_data="admin:help")],
+        [InlineKeyboardButton(labels[0], callback_data="admin:section:users"),
+         InlineKeyboardButton(labels[1], callback_data="admin:section:finance")],
+        [InlineKeyboardButton(labels[2], callback_data="admin:section:ai"),
+         InlineKeyboardButton(labels[3], callback_data="admin:section:system")],
+        [InlineKeyboardButton("🌐 فارسی / English", callback_data="admin:lang:toggle"),
+         InlineKeyboardButton("🔄 " + ("Refresh" if is_en else "به‌روزرسانی"), callback_data="admin:refresh")],
         [InlineKeyboardButton(t(lang, "main_menu_btn"), callback_data="home")],
     ])
 
+
+def _admin_section_view(section, lang="fa"):
+    """Bilingual submenu; every action is routed to an existing handler."""
+    en = lang == "en"
+    back = InlineKeyboardButton("⬅️ Dashboard" if en else "⬅️ داشبورد", callback_data="admin:refresh")
+    sections = {
+        "users": ("👥 <b>Users</b>\nSearch, inspect profiles and manage app access." if en else "👥 <b>کاربران</b>\nجست‌وجو، پروفایل، کیف پول و دسترسی اپ کاربران.",
+                   [("🔎 Search user" if en else "🔎 جست‌وجوی کاربر", "admin:users:search"),
+                    ("📋 User directory" if en else "📋 فهرست کاربران", "admin:users:page:0")]),
+        "finance": ("💳 <b>Finance</b>\nPayments, subscriptions, ledger and admin activity." if en else "💳 <b>امور مالی</b>\nپرداخت‌ها، اشتراک‌ها، دفتر مالی و فعالیت مدیر.",
+                     [("📊 Finance overview" if en else "📊 گزارش مالی", "admin:finance"),
+                      ("🧾 Payment history" if en else "🧾 تاریخچه پرداخت", "admin:payments:page:0"),
+                      ("👑 Subscriptions" if en else "👑 مدیریت اشتراک‌ها", "admin:subs:page:0"),
+                      ("📋 Admin activity" if en else "📋 فعالیت مدیر", "admin:audit:page:0")]),
+        "ai": ("🧠 <b>AI & pricing</b>\nModel status, provider usage and price sync." if en else "🧠 <b>هوش مصنوعی و تعرفه</b>\nوضعیت مدل‌ها، مصرف سرویس‌دهنده و همگام‌سازی قیمت.",
+                [("🧠 Models & pricing" if en else "🧠 مدل‌ها و تعرفه‌ها", "admin:models"),
+                 ("💱 Sync prices" if en else "💱 همگام‌سازی قیمت‌ها", "admin:syncprices")]),
+        "system": ("🔐 <b>Security & system</b>\nApp sessions, health, backups and guide." if en else "🔐 <b>امنیت و سیستم</b>\nنشست‌های اپ، سلامت سرویس، پشتیبان‌گیری و راهنما.",
+                    [("🔐 App security" if en else "🔐 امنیت اپ و نشست‌ها", "admin:security"),
+                     ("🩺 System health" if en else "🩺 سلامت سیستم", "admin:health"),
+                     ("💾 Create backup" if en else "💾 تهیه نسخه پشتیبان", "admin:backup"),
+                     ("📖 Admin guide" if en else "📖 راهنمای مدیریت", "admin:help")]),
+    }
+    if section not in sections:
+        raise ValueError("Unknown admin section")
+    title, items = sections[section]
+    rows = [[InlineKeyboardButton(label, callback_data=callback)] for label, callback in items]
+    rows.append([back])
+    return title, InlineKeyboardMarkup(rows)
 
 def _admin_audit(admin_id, action, target_user_id=None, details=""):
     with db() as c:
@@ -6574,58 +6615,31 @@ def admin_commands_help_text(lang="fa"):
 
 
 def _admin_stats_text(lang="fa"):
-    is_en = (lang == "en")
+    """Compact operational dashboard; detailed records live in their sections."""
+    en = lang == "en"
     now = time.time()
     with db() as c:
         total = c.execute("SELECT COUNT(*) FROM bot_users").fetchone()[0]
         day = c.execute("SELECT COUNT(*) FROM bot_users WHERE last_seen >= ?", (now - 86400,)).fetchone()[0]
         week = c.execute("SELECT COUNT(*) FROM bot_users WHERE last_seen >= ?", (now - 7 * 86400,)).fetchone()[0]
-        month = c.execute("SELECT COUNT(*) FROM bot_users WHERE last_seen >= ?", (now - 30 * 86400,)).fetchone()[0]
+        pending = c.execute("SELECT COUNT(*) FROM payment_requests WHERE status='review'").fetchone()[0]
+        sessions = c.execute("SELECT COUNT(*) FROM app_sessions").fetchone()[0]
         requests = c.execute("SELECT COUNT(*) FROM usage").fetchone()[0]
-        pending_payments = c.execute("SELECT COUNT(*) FROM payment_requests WHERE status='review'").fetchone()[0]
-        rows = c.execute("""
-            SELECT u.user_id, u.username, u.first_name, u.last_seen,
-                   COUNT(x.id) AS requests
-            FROM bot_users u
-            LEFT JOIN usage x ON x.user_id=u.user_id
-            GROUP BY u.user_id
-            ORDER BY u.last_seen DESC
-            LIMIT 15
-        """).fetchall()
-
-    def ago(ts):
-        seconds = max(0, int(now - ts))
-        if seconds < 60:
-            return "just now" if is_en else "همین الان"
-        if seconds < 3600:
-            return f"{seconds // 60}m ago" if is_en else f"{seconds // 60} دقیقه پیش"
-        if seconds < 86400:
-            return f"{seconds // 3600}h ago" if is_en else f"{seconds // 3600} ساعت پیش"
-        return f"{seconds // 86400}d ago" if is_en else f"{seconds // 86400} روز پیش"
-
-    lines = [
-        f"🔐 {'Admin Panel' if is_en else 'پنل مدیریت ربات'} (v{globals().get('BOT_RELEASE_VERSION', BOT_VERSION)})",
-        "",
-        f"👥 {'Total users' if is_en else 'کل کاربران ثبت‌شده'}: {total}",
-        f"🟢 {'Active 24h' if is_en else 'فعال در ۲۴ ساعت اخیر'}: {day}",
-        f"📅 {'Active 7d' if is_en else 'فعال در ۷ روز اخیر'}: {week}",
-        f"🗓 {'Active 30d' if is_en else 'فعال در ۳۰ روز اخیر'}: {month}",
-        f"📨 {'Total requests' if is_en else 'کل درخواست‌های ثبت‌شده'}: {requests}",
-        f"💳 {'Pending payments' if is_en else 'پرداخت‌های در انتظار بررسی'}: {pending_payments}",
-        "",
-        "👤 Recent users:" if is_en else "آخرین 👤 کاربران:",
-    ]
-    for i, r in enumerate(rows, 1):
-        name = r["first_name"] or ("No name" if is_en else "بدون نام")
-        username = "@" + r["username"] if r["username"] else ("no username" if is_en else "بدون یوزرنیم")
-        lines.append(
-            f"{i}. {name} | {username}\n"
-            f"{'ID' if is_en else 'شناسه'}: {r['user_id']} | {'Req' if is_en else 'درخواست'}: {r['requests']}\n"
-            f"{'Last active' if is_en else 'آخرین فعالیت'}: {ago(r['last_seen'])}"
+    if en:
+        return (
+            f"🔐 <b>Drn AI Admin</b> · v{globals().get('BOT_RELEASE_VERSION', BOT_VERSION)}\n\n"
+            f"👥 Users: <b>{total:,}</b>  ·  🟢 Active 24h: <b>{day:,}</b>\n"
+            f"📅 Active 7d: <b>{week:,}</b>  ·  📨 Requests: <b>{requests:,}</b>\n"
+            f"🧾 Payments to review: <b>{pending:,}</b>  ·  🔐 App sessions: <b>{sessions:,}</b>\n\n"
+            "Choose a section below to manage the platform."
         )
-    lines.extend(["", "Historical user stats require prior database records." if is_en else "آمار کاربران قدیمی فقط در صورت وجود اطلاعات قبلی در دیتابیس قابل بازیابی است."])
-    return "\n".join(lines)
-
+    return (
+        f"🔐 <b>مدیریت Drn AI</b> · نسخه {globals().get('BOT_RELEASE_VERSION', BOT_VERSION)}\n\n"
+        f"👥 کاربران: <b>{total:,}</b>  ·  🟢 فعال ۲۴ ساعت: <b>{day:,}</b>\n"
+        f"📅 فعال ۷ روز: <b>{week:,}</b>  ·  📨 درخواست‌ها: <b>{requests:,}</b>\n"
+        f"🧾 پرداخت‌های نیازمند بررسی: <b>{pending:,}</b>  ·  🔐 نشست‌های اپ: <b>{sessions:,}</b>\n\n"
+        "برای مدیریت، یکی از بخش‌های زیر را انتخاب کنید."
+    )
 
 async def show_admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
