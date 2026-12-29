@@ -5799,15 +5799,18 @@ def release_horde_job(job_id):
         c.execute("UPDATE horde_jobs SET status='pending' WHERE job_id=? AND status='delivering'", (job_id,))
 
 def fail_horde_job(job, detail):
-    """Close a failed job and give today's free quota back."""
-    finish_horde_job(job["job_id"], "error", detail)
+    """Finalize a failed job and release only the quota reserved for that job."""
+    if not finish_horde_job(job["job_id"], "error", detail):
+        return False
     created = datetime.fromisoformat(job["created_at"]) + timedelta(hours=3, minutes=30)
     with db() as c:
-        # Refund the quota against the same Tehran calendar day on which
-        # the image request was created. Do not compare it with today's date:
-        # delayed failures must still refund the original reservation.
         c.execute("UPDATE free_usage SET count=MAX(0,count-1) WHERE user_id=? AND day=? AND kind='image'",
                   (job["user_id"], str(created.date())))
+    plan = str(job["quota_plan"] or "") if "quota_plan" in job.keys() else ""
+    reservation_day = job["quota_day"] if "quota_day" in job.keys() else None
+    if plan in ("go", "plus", "pro", "max"):
+        release_subscription_quota(int(job["user_id"]), "image", reservation_day)
+    return True
 
 async def deliver_horde_jobs(app):
     with db() as c:
