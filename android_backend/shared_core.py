@@ -3713,6 +3713,15 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = q.from_user.id
     action = q.data
     lang = get_user_lang(user_id, context)
+    if user_id != ADMIN_ID:
+        await q.answer(t(lang, "admin_denied"), show_alert=True)
+        return
+    if action != "admin_login" and not action.startswith(("admin:", "payment:approve:", "payment:reject:")):
+        await q.answer("عملیات نامعتبر است.", show_alert=True)
+        return
+    if action != "admin_login" and not admin_session_active(user_id):
+        await ask_admin_password(update, context)
+        return
     # Keep paid model catalog visible to every plan; subscription checks happen on selection.
     if action in ("text:tier:paid", "provider:kaya"):
         # Normalize every entry path into the same paid-model selector.
@@ -7163,9 +7172,8 @@ async def maintenance_loop(app):
         await asyncio.sleep(300)
 
 async def post_init(app):
-    # Complete the initial pricing sync BEFORE polling/webhook updates can reach
-    # invoice handlers. This removes the startup race that previously blocked
-    # the first subscription invoice while the background sync was still running.
+    # Admin-only Telegram runtime: retain billing maintenance but never deliver
+    # user-facing image jobs through Telegram.
     try:
         ok, detail = await sync_kaya_catalog(force=True)
         logging.getLogger("drn").info("startup KayaAI price sync: ok=%s %s", ok, detail)
@@ -7174,9 +7182,6 @@ async def post_init(app):
     except Exception:
         logging.getLogger("drn").exception("startup price sync failed")
     app.bot_data["maintenance_task"] = asyncio.create_task(maintenance_loop(app))
-    with db() as c:
-        c.execute("UPDATE horde_jobs SET status='pending' WHERE status='delivering'")
-    app.bot_data["delivery_task"] = asyncio.create_task(horde_delivery_loop(app))
     if AUTO_GATEWAY_ENABLED:
         app.bot_data["verify_task"] = asyncio.create_task(auto_verify_loop(app))
 
@@ -7359,24 +7364,22 @@ def main():
     app = builder.build()
     app.add_error_handler(on_error)
     app.add_handler(TypeHandler(Update, track_all_users), group=-1)
+    # Telegram is only the one-time app-pairing channel plus the private admin console.
+    app.add_handler(CommandHandler("app_pair", app_pair_command, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("admin", admin_panel, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("help_admin", admin_session_required(help_admin_command), filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("start", start, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("app_pair", app_pair_command, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("reset", reset, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("new", reset, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("jobs", jobs_command, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("terms", terms_command, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("backup", admin_session_required(backup_command), filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("health", admin_session_required(health_command), filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("syncprices", admin_session_required(syncprices_command), filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("probeimagecost", admin_session_required(probeimagecost_command), filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("billing_pending", billing_pending_command, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CommandHandler("billing_reconcile", billing_reconcile_command, filters=filters.ChatType.PRIVATE))
-    app.add_handler(CallbackQueryHandler(menu_callback))
-    app.add_handler(MessageHandler((filters.PHOTO | filters.Document.IMAGE) & filters.ChatType.PRIVATE, handle_photo))
-    app.add_handler(MessageHandler(filters.Document.ALL & ~filters.Document.IMAGE & filters.ChatType.PRIVATE, handle_document))
-    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE, handle_text))
+    app.add_handler(CommandHandler("billing_pending", admin_session_required(billing_pending_command), filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler("billing_reconcile", admin_session_required(billing_reconcile_command), filters=filters.ChatType.PRIVATE))
+    app.add_handler(CallbackQueryHandler(menu_callback, pattern=r"^(admin_login|admin(?::|$)|payment:(approve|reject):)"))
+    # Password and other text-based admin prompts are accepted only from ADMIN_ID.
+    app.add_handler(MessageHandler(
+        filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE & filters.User(user_id=ADMIN_ID),
+        handle_text,
+    ))
     print(f"Drn AI v{BOT_VERSION} started...")
     app.run_polling()
 
