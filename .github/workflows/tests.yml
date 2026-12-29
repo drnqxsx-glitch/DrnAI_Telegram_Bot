@@ -4,7 +4,7 @@ on:
   push:
     branches: [main, fix/payment-quota-horde-atomicity, 'fix/**', 'release/**']
   pull_request:
-    branches: [main]
+    branches: [main, fix/kayaai-catalog-404-core-4.1.40]
 
 jobs:
   unittest:

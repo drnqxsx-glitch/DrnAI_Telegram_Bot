@@ -8,7 +8,7 @@ import sys
 from android_backend import shared_core as _core
 
 # Product release and shared engine versions are reported independently.
-_core.BOT_RELEASE_VERSION = "4.1.36"
+_core.BOT_RELEASE_VERSION = "4.1.42"
 sys.modules[__name__] = _core
 
 if __name__ == "__main__":
