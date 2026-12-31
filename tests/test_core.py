@@ -96,6 +96,10 @@ class Core(unittest.TestCase):
         self.assertTrue(bot.admin_session_active(7))
 
 class SharedCoreIntegration(unittest.TestCase):
+    def test_release_and_shared_core_versions_are_synchronized(self):
+        self.assertEqual(bot.BOT_RELEASE_VERSION, "4.1.44")
+        self.assertEqual(bot.BOT_VERSION, "4.2.3")
+
     def test_bot_entrypoint_uses_shared_core(self):
         self.assertTrue(bot.__file__.replace("\\", "/").endswith("android_backend/shared_core.py"))
         self.assertEqual(bot.BOT_VERSION, "4.1.40")
