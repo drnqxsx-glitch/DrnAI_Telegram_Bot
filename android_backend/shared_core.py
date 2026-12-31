@@ -3652,6 +3652,11 @@ def usage_credit_snapshot(user_id: int):
                     base = 5000
                 elif base <= 0 and kind in ("image_analysis", "vision"):
                     base = 2500
+                elif base <= 0 and kind == "text":
+                    # Some free providers omit token usage entirely. A successful
+                    # zero-token row must still consume a conservative request estimate,
+                    # otherwise the Free plan can bypass its rolling 6h/24h limits.
+                    base = 4000
                 if not meter_v2:
                     if "drn_usage:thinking=1" in detail:
                         factor *= 1.5
