@@ -87,9 +87,20 @@ def _install_fa_emoji_outbound_fix():
 
 load_dotenv()
 
+try:
+    AI_RESPONSE_TIMEOUT_SECONDS = max(600, int(os.getenv("DRN_AI_RESPONSE_TIMEOUT_SECONDS", "600")))
+except (TypeError, ValueError):
+    AI_RESPONSE_TIMEOUT_SECONDS = 600
+
 import logging
 import subprocess
-BOT_VERSION = "4.1.40"
+
+PERF_LOG = logging.getLogger("drn.performance")
+REQUEST_TRACE_ID = contextvars.ContextVar("drn_request_trace_id", default="-")
+STREAM_DELTA_CALLBACK = contextvars.ContextVar("drn_stream_delta_callback", default=None)
+STREAM_CANCEL_EVENT = contextvars.ContextVar("drn_stream_cancel_event", default=None)
+STREAM_DELTA_EMITTED = contextvars.ContextVar("drn_stream_delta_emitted", default=False)
+BOT_VERSION = "4.2.3"
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 logging.getLogger("httpx").setLevel(logging.WARNING)
 
@@ -108,7 +119,9 @@ HORDE_TIMEOUT_SECONDS = int(os.getenv("HORDE_TIMEOUT_SECONDS", "600"))
 HORDE_ALLOW_NSFW = False  # NSFW is locked by default; per-user Plus/Pro setting controls the UI gate.
 TOKEN_PRICE_RIAL = max(1, int(os.getenv("TOKEN_PRICE_RIAL", "1000")))
 # Fixed customer-facing 30-day subscription prices (Toman).
-SUBSCRIPTION_PRICES_TOMAN = {"go": 99_000, "plus": 299_000, "pro": 599_000, "max": 999_000}
+SUBSCRIPTION_PRICES_TOMAN = {"go": 199_000, "plus": 499_000, "pro": 999_000}
+# Paid usage is included in subscription quotas; wallet balances are legacy financial records only.
+SUBSCRIPTION_USAGE_ONLY = True
 SUBSCRIPTION_DAYS = 30
 
 # No hard-coded KayaAI model price fallback. Live subscription pricing uses actual account usage samples.
@@ -284,6 +297,11 @@ def wallet_settle(user_id, reserved_tenths, final_tenths, kind, description, hol
         if delta:
             c.execute("INSERT INTO wallet_transactions(user_id,delta_tenths,kind,description,created_at) VALUES(?,?,?,?,?)",
                       (int(user_id), -delta, "settlement", str(description)[:500], now))
+        if hold_id is not None:
+            c.execute("""UPDATE billing_reconciliations SET status='resolved',final_tenths=?,resolved_at=?,
+                detail=CASE WHEN COALESCE(detail,'')='' THEN 'settled' ELSE detail || '; settled' END
+                WHERE hold_id=? AND status='pending'""",
+                (final_tenths, now, int(hold_id)))
     return True, 0
 
 
@@ -306,6 +324,14 @@ def create_billing_reconciliation(user_id, kind, model, started_at, usage, hold_
                 (int(hold_id),int(user_id),str(kind),str(model),str(started_at or ""),str(response_id or ""),
                  usage_json,before_total,after_total,int(reserved_tenths),final_tenths,actual_cost_toman,
                  1 if delivered else 0,str(detail or "")[:1000],now))
+            # A streaming reservation creates a pending row before the provider call.
+            # Enrich that same row when usage/response metadata becomes available.
+            c.execute("""UPDATE billing_reconciliations SET user_id=?,kind=?,model=?,started_at=?,response_id=?,
+                usage_json=?,before_total=?,after_total=?,reserved_tenths=?,final_tenths=?,actual_cost_toman=?,
+                delivered=?,detail=? WHERE hold_id=? AND status='pending'""",
+                (int(user_id),str(kind),str(model),str(started_at or ""),str(response_id or ""),usage_json,
+                 before_total,after_total,int(reserved_tenths),final_tenths,actual_cost_toman,
+                 1 if delivered else 0,str(detail or "")[:1000],int(hold_id)))
         else:
             c.execute("""INSERT INTO billing_reconciliations
                 (user_id,kind,model,started_at,response_id,usage_json,before_total,after_total,
@@ -391,27 +417,27 @@ def _zarinpal_endpoints():
     )
 
 def credit_gateway_payment(req_id: int, ref_id: str) -> bool:
-    """Atomically approve an invoice and apply its wallet/subscription grant exactly once."""
+    """Approve a subscription invoice once; customer wallet top-ups are disabled."""
     now = datetime.now(timezone.utc).isoformat()
     with db() as c:
-        req = c.execute("SELECT user_id,tokens,COALESCE(plan,'') AS plan,COALESCE(wallet_tenths,0) AS wallet_tenths FROM payment_requests WHERE id=?", (req_id,)).fetchone()
+        req = c.execute(
+            "SELECT user_id, COALESCE(plan,'') AS plan FROM payment_requests WHERE id=?",
+            (req_id,),
+        ).fetchone()
         if not req:
             return False
-        cur = c.execute("UPDATE payment_requests SET status='approved',reference=?,reviewed_at=? WHERE id=? AND status!='approved'",
-                        (f"ZP:{ref_id}", now, req_id))
+        raw_plan = str(req["plan"] or "").lower()
+        plan = normalize_subscription_plan(raw_plan)
+        if plan not in ("go", "plus", "pro"):
+            return False
+        cur = c.execute(
+            "UPDATE payment_requests SET status='approved',reference=?,reviewed_at=? "
+            "WHERE id=? AND status!='approved'",
+            (f"ZP:{ref_id}", now, req_id),
+        )
         if cur.rowcount != 1:
             return False
-        uid = int(req["user_id"])
-        if req["plan"] in ("go","plus","pro","max"):
-            credit_subscription_purchase(uid, req["plan"], req_id, now,
-                                          wallet_tenths=req["wallet_tenths"], conn=c)
-        else:
-            tenths = int(req["tokens"]) * 10
-            c.execute("INSERT OR IGNORE INTO wallets(user_id) VALUES(?)", (uid,))
-            c.execute("UPDATE wallets SET balance_tenths=balance_tenths+?,purchased_tenths=purchased_tenths+? WHERE user_id=?",
-                      (tenths,tenths,uid))
-            c.execute("INSERT INTO wallet_transactions(user_id,delta_tenths,kind,description,created_at) VALUES(?,?,?,?,?)",
-                      (uid,tenths,"purchase",f"پرداخت خودکار #{req_id} (Ref:{ref_id})",now))
+    credit_subscription_purchase(int(req["user_id"]), plan, req_id, now, wallet_tenths=0)
     return True
 
 async def auto_verify_payments(app):
@@ -419,7 +445,7 @@ async def auto_verify_payments(app):
     with db() as c:
         rows = c.execute(
             "SELECT id,user_id,tokens,amount_rial,reference,COALESCE(plan,'') AS plan FROM payment_requests "
-            "WHERE COALESCE(plan,'') IN ('go','plus','pro','max','wallet','') "
+            "WHERE COALESCE(plan,'') IN ('go','plus','pro') "
             "AND status IN ('awaiting_payment','awaiting_reference','review','expired','cancelled') "
             "AND COALESCE(reference,'')!='' AND reference NOT LIKE 'ZP:%' AND created_at>? "
             "ORDER BY RANDOM() LIMIT 30", (cutoff,)).fetchall()
@@ -427,10 +453,15 @@ async def auto_verify_payments(app):
         ok, ref_id, _ = await gateway_verify_payment(r["id"], r["reference"], int(r["amount_rial"]))
         if not ok or not credit_gateway_payment(r["id"], ref_id):
             continue
-        if r["plan"] not in ("go", "plus", "pro", "max"):
-            grant_referral_on_first_approval(int(r["user_id"]))
+        approved_plan = normalize_subscription_plan(str(r["plan"] or ""))
+        if approved_plan not in ("go", "plus", "pro"):
+            continue
         try:
-            note = (f"اشتراک {r['plan'].upper()} به مدت ۳۰ روز فعال شد." if r["plan"] in ("go", "plus", "pro", "max") else t(get_user_lang(int(r["user_id"])), "pay_approved_user", tokens=r["tokens"]))
+            note = (
+                f"اشتراک {approved_plan.upper()} به مدت ۳۰ روز فعال شد؛ مصرف از سهمیه روزانه انجام می‌شود."
+                if get_user_lang(int(r["user_id"])) != "en"
+                else f"{approved_plan.upper()} is active for 30 days; usage is included in rolling usage credits."
+            )
             await app.bot.send_message(chat_id=r["user_id"], text=note)
         except Exception:
             logging.getLogger("drn").warning("could not notify user about invoice %s", r["id"])
@@ -579,13 +610,8 @@ def init_db():
         )""")
         c.execute("""CREATE TABLE IF NOT EXISTS horde_jobs (
             job_id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, chat_id INTEGER NOT NULL,
-            model TEXT, prompt TEXT, created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
-            quota_plan TEXT, quota_day TEXT
+            model TEXT, prompt TEXT, created_at TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'pending'
         )""")
-        horde_cols = {r[1] for r in c.execute("PRAGMA table_info(horde_jobs)").fetchall()}
-        for col in ("quota_plan", "quota_day"):
-            if col not in horde_cols:
-                c.execute(f"ALTER TABLE horde_jobs ADD COLUMN {col} TEXT")
         c.execute("""CREATE TABLE IF NOT EXISTS quota_snapshots (
             provider TEXT PRIMARY KEY, remaining_requests TEXT, remaining_tokens TEXT,
             captured_at TEXT NOT NULL
@@ -606,6 +632,10 @@ def init_db():
         )""")
         c.execute("""CREATE TABLE IF NOT EXISTS kaya_billed_ids (
             site_id TEXT PRIMARY KEY, user_id INTEGER, credits REAL, model TEXT, created_at TEXT NOT NULL
+        )""")
+        # Shared with the Telegram bot: serialize KayaAI billing probes across processes.
+        c.execute("""CREATE TABLE IF NOT EXISTS kaya_model_locks (
+            model TEXT PRIMARY KEY, owner TEXT NOT NULL, expires_at REAL NOT NULL
         )""")
         c.execute("""CREATE TABLE IF NOT EXISTS payment_requests (
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
@@ -725,8 +755,10 @@ def init_db():
             enabled INTEGER NOT NULL DEFAULT 0, updated_at TEXT NOT NULL,
             PRIMARY KEY(user_id, feature)
         )""")
+        # Remove persisted state for the retired feature flag.
+        c.execute("DELETE FROM paid_feature_settings WHERE feature='research'")
         c.execute("""CREATE TABLE IF NOT EXISTS subscriptions (
-            user_id INTEGER PRIMARY KEY, plan TEXT NOT NULL CHECK(plan IN ('go','plus','pro','max')),
+            user_id INTEGER PRIMARY KEY, plan TEXT NOT NULL CHECK(plan IN ('free','go','plus','pro')),
             starts_at TEXT NOT NULL, expires_at TEXT NOT NULL,
             nsfw_enabled INTEGER NOT NULL DEFAULT 1,
             nsfw_text_locked INTEGER NOT NULL DEFAULT 1,
@@ -743,13 +775,13 @@ def init_db():
         daily_cols = {r[1] for r in c.execute("PRAGMA table_info(subscription_daily_usage)").fetchall()}
         if "image_analysis_count" not in daily_cols:
             c.execute("ALTER TABLE subscription_daily_usage ADD COLUMN image_analysis_count INTEGER NOT NULL DEFAULT 0")
-        # Safely widen the existing CHECK constraint to include MAX without
-        # changing any user's plan, start date, expiry, or NSFW preference.
+        # Upgrade legacy subscription schemas to the supported four-tier catalog.
         sub_sql = c.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='subscriptions'").fetchone()
-        if sub_sql and "'go'" not in str(sub_sql[0]).lower():
+        sub_schema_sql = str(sub_sql[0]).lower() if sub_sql else ""
+        if sub_sql and "'go'" not in sub_schema_sql:
             c.execute("ALTER TABLE subscriptions RENAME TO subscriptions_v417_migration")
             c.execute("""CREATE TABLE subscriptions (
-                user_id INTEGER PRIMARY KEY, plan TEXT NOT NULL CHECK(plan IN ('go','plus','pro','max')),
+                user_id INTEGER PRIMARY KEY, plan TEXT NOT NULL CHECK(plan IN ('free','go','plus','pro')),
                 starts_at TEXT NOT NULL, expires_at TEXT NOT NULL,
                 nsfw_enabled INTEGER NOT NULL DEFAULT 1,
                 nsfw_text_locked INTEGER NOT NULL DEFAULT 1,
@@ -761,7 +793,7 @@ def init_db():
             text_lock = "nsfw_text_locked" if "nsfw_text_locked" in old_cols else "nsfw_enabled"
             image_lock = "nsfw_image_locked" if "nsfw_image_locked" in old_cols else "nsfw_enabled"
             web_lock = "web_search_enabled" if "web_search_enabled" in old_cols else "0"
-            c.execute(f"INSERT INTO subscriptions(user_id,plan,starts_at,expires_at,nsfw_enabled,nsfw_text_locked,nsfw_image_locked,web_search_enabled,updated_at) SELECT user_id,plan,starts_at,expires_at,nsfw_enabled,{text_lock},{image_lock},{web_lock},updated_at FROM subscriptions_v417_migration")
+            c.execute(f"INSERT INTO subscriptions(user_id,plan,starts_at,expires_at,nsfw_enabled,nsfw_text_locked,nsfw_image_locked,web_search_enabled,updated_at) SELECT user_id,CASE WHEN lower(plan)='max' THEN 'free' WHEN lower(plan) IN ('go','plus','pro') THEN lower(plan) ELSE 'free' END,starts_at,expires_at,nsfw_enabled,{text_lock},{image_lock},{web_lock},updated_at FROM subscriptions_v417_migration")
             c.execute("DROP TABLE subscriptions_v417_migration")
         # Split the former shared NSFW preference into independent text/image locks.
         # Existing users retain their previous setting in both new controls.
@@ -880,48 +912,48 @@ L10N = {
         "wallet_buy_btn": "مشاهده 👑 اشتراک",
         "wallet_go_btn": "رفتن به اشتراک 👑 VIP",
         "locked_title": "<b>دسترسی 🔒 VIP به {kind_label} قفل است</b>",
-        "locked_body": "برای استفاده از مدل‌های پولی، اشتراک Go، Plus، Pro یا MAX را فعال کن.",
-        "locked_toast_text": "بخش متن پولی 🔒 است؛ اشتراک Go، Plus، Pro یا MAX را فعال کن.",
-        "locked_toast_img": "بخش تصویر 🔒 است؛ اشتراک Go، Plus، Pro یا MAX را فعال کن.",
-        "wallet_title": "<b>کیف 👛 پول و فروشگاه توکن Drn AI</b>",
-        "wallet_bal": "موجودی 💰 فعلی: <b>{bal:.1f} توکن</b>",
-        "wallet_purchased": "مجموع ➕ خرید: {val:.1f} توکن",
-        "wallet_spent": "مجموع ➖ مصرف: {val:.1f} توکن",
-        "wallet_stats": "پیام‌های 💬 VIP: {txt} | 🖼 تصاویر VIP: {img}",
-        "wallet_no_tx": "هنوز تراکنشی ثبت نشده است.",
-        "wallet_recent_tx": "<b>۵ تراکنش اخیر</b>",
-        "wallet_rate": "تعرفه 💳 پایه: هر توکن <b>{rate:,} ریال</b>",
-        "wallet_refresh": "به‌روزرسانی 🔄 موجودی",
-        "wallet_promo_btn": "وارد 🎟 کردن کد تخفیف",
-        "wallet_ref_btn": "لینک 🤝 دعوت من",
-        "wallet_promo_prompt": "<b>کد 🎟 تخفیف / هدیه</b>\n\nکد تخفیف خود را در پیام بعدی بفرست تا بررسی و اعمال شود.",
-        "wallet_ref_text": "<b>سیستم 🤝 معرفی دوستان</b>\n\nلینک اختصاصی دعوت تو:\n<code>{link}</code>\n\n🎁 با اولین خرید تأییدشده هر دوست، <b>{bonus} توکن</b> به کیف پولت اضافه می‌شود.",
-        "back_to_wallet": "↩️ بازگشت به کیف پول",
-        "invoice_submitted": "اعلام ✅ پرداخت فاکتور شماره #{req_id} ثبت شد. پس از بررسی، توکن‌ها به کیف پولت اضافه می‌شوند.",
+        "locked_body": "برای استفاده از مدل‌های پولی، اشتراک Go، Plus یا Pro را فعال کن.",
+        "locked_toast_text": "بخش متن پولی 🔒 است؛ اشتراک Go، Plus یا Pro را فعال کن.",
+        "locked_toast_img": "بخش تصویر 🔒 است؛ اشتراک Go، Plus یا Pro را فعال کن.",
+        "wallet_title": "<b>اشتراک و سهمیه مصرف Drn AI</b>",
+        "wallet_bal": "مصرف بر اساس سهمیه روزانه اشتراک است.",
+        "wallet_purchased": "سوابق خرید تاریخی در دفتر مالی نگهداری می‌شوند.",
+        "wallet_spent": "سوابق مصرف تاریخی در دفتر مالی نگهداری می‌شوند.",
+        "wallet_stats": "آمار مصرف اشتراک",
+        "wallet_no_tx": "تراکنش اشتراکی ثبت نشده است.",
+        "wallet_recent_tx": "<b>۵ پرداخت اشتراک اخیر</b>",
+        "wallet_rate": "قیمت‌گذاری بر اساس پلن اشتراک است.",
+        "wallet_refresh": "به‌روزرسانی 🔄 وضعیت اشتراک",
+        "wallet_promo_btn": "کدهای شارژ غیرفعال‌اند",
+        "wallet_ref_btn": "پاداش ارجاع غیرفعال است",
+        "wallet_promo_prompt": "کدهای شارژ کیف پول غیرفعال‌اند.",
+        "wallet_ref_text": "سیستم معرفی دوستان و پاداش کیف پول غیرفعال است.",
+        "back_to_wallet": "↩️ بازگشت به اشتراک",
+        "invoice_submitted": "پرداخت فاکتور اشتراک #{req_id} ثبت شد. پس از بررسی، پلن فعال می‌شود و مصرف از سهمیه روزانه خواهد بود.",
         "invoice_cancelled": "فاکتور 🗑 شماره #{req_id} لغو شد.",
-        "buy_new_pack": "خرید 👛 بسته جدید",
-        "invoice_title": "<b>فاکتور 🧾 شارژ VIP #{req_id}</b>\n\nبسته: <b>{tokens} توکن</b>\nمبلغ قابل پرداخت: <b>{amount:,} ریال</b>\n(برای تأیید سریع‌تر، دقیقاً همین مبلغ را واریز کن)\n\n💳 اطلاعات پرداخت:\n<code>{bank}</code>\n\nپس از واریز، دکمه «پرداخت را انجام دادم» را بزن.",
-        "pay_approved_user": "پرداخت ✅ تأیید شد! {tokens} توکن به کیف پولت اضافه شد.",
+        "buy_new_pack": "مشاهده پلن‌های اشتراک",
+        "invoice_title": "<b>فاکتور 🧾 اشتراک #{req_id}</b>\n\nپلن: <b>{plan}</b>\nمبلغ قابل پرداخت: <b>{amount:,} ریال</b>\n\n💳 اطلاعات پرداخت:\n<code>{bank}</code>\n\nپس از پرداخت، دکمه «پرداخت را انجام دادم» را بزن.",
+        "pay_approved_user": "پرداخت اشتراک تأیید شد؛ پلن شما فعال است و مصرف از سهمیه روزانه انجام می‌شود.",
         "pay_rejected_user": "درخواست ❌ پرداخت شماره #{req_id} تأیید نشد. برای پیگیری با پشتیبانی تماس بگیر.",
-        "pay_ref_bonus_admin": "دوست 🎉 دعوت‌شده‌ات اولین خریدش را انجام داد و {bonus} توکن هدیه به کیف پولت اضافه شد!",
+        "pay_ref_bonus_admin": "پاداش‌های ارجاع مبتنی بر کیف پول غیرفعال‌اند.",
         "terms_title": "<b>قوانین، 📜 شفافیت مالی و حریم خصوصی Drn AI</b>",
         "reset_done": "گفت‌وگو ریست شد ✅\nپیام‌های قبلی پاک شدند و مدل دیگر آن‌ها را به یاد ندارد.",
         "choose_start": "ابتدا از /start بخش متن یا تصویر را انتخاب کن.",
         "busy_msg": "⏳ درخواست قبلی‌ات هنوز در حال انجام است؛ لطفاً تا رسیدن جواب صبر کن.",
         "preparing_reply": "⏳ در حال آماده‌سازی پاسخ از مدل {model}{ws}...",
         "ws_active": " · 🌐 وب فعال",
-        "cost_msg_footer": "\n\n💰 هزینه این پیام: {cost} توکن | موجودی: {bal} توکن",
-        "cost_img_footer": "هزینه 💰 این تصویر: {cost} توکن | موجودی: {bal} توکن",
+        "cost_msg_footer": "\n\nمصرف این پیام از سهمیه روزانه اشتراک انجام شد.",
+        "cost_img_footer": "مصرف این تصویر از سهمیه روزانه اشتراک انجام شد.",
         "web_sources": "\n\n🌐 <b>منابع جست‌وجوی وب:</b>",
         "img_done_caption": "تصویر ✅ تولید شد\nمدل: {model}",
         "img_wait_paid": "⏳ درخواست تصویر ارسال شد؛ لطفاً صبر کن...",
         "img_wait_free": "⏳ درخواست تصویر رایگان ثبت شد؛ در حال انتظار برای صف...",
-        "img_err_refund": "خطا ⚠️ در تولید تصویر؛ مبلغ رزروشده بازگردانده شد:\n{err}",
+        "img_err_refund": "خطا ⚠️ در تولید تصویر؛ سهمیه مصرف نشد:\n{err}",
         "img_free_cooldown": "⏱ تولید تصویر رایگان هر {cd} ثانیه یک بار ممکن است؛ {left} ثانیه دیگر دوباره تلاش کن.",
         "txt_free_cooldown": "⏱ برای جلوگیری از فشار روی سرویس رایگان، {left} ثانیه دیگر پیام بعدی را بفرست.",
         "img_free_limit": "سهمیه 📅 رایگان تصویر امروزت ({lim} تصویر) تمام شد و فردا ساعت ۰۰:۰۰ به وقت تهران تازه می‌شود.\nبرای ادامه می‌توانی از مدل‌های پولی تصویر استفاده کنی.",
         "txt_free_limit": "سهمیه 📅 رایگان امروزت ({lim} پیام) تمام شد و فردا ساعت ۰۰:۰۰ به وقت تهران تازه می‌شود.\nبرای ادامه می‌توانی از مدل‌های پولی استفاده کنی.",
-        "insufficient_bal": "برای استفاده از مدل‌های پولی، اشتراک Go، Plus، Pro یا MAX لازم است.",
+        "insufficient_bal": "برای استفاده از مدل‌های پولی، اشتراک Go، Plus یا Pro لازم است.",
         "err_prefix": "خطا ⚠️:\n{msg}",
         "no_answer": "پاسخی دریافت نشد؛ لطفاً دوباره تلاش کن.",
         "admin_pw_prompt": "رمز 🔐 عبور پنل مدیریت را ارسال کن:",
@@ -982,30 +1014,30 @@ L10N = {
         "wallet_buy_btn": "👑 View Subscription",
         "wallet_go_btn": "👑 Open Subscription",
         "locked_title": "🔒 <b>VIP access to {kind_label} is locked</b>",
-        "locked_body": "Activate a Go, Plus, Pro, or MAX monthly subscription to unlock paid models.",
-        "locked_toast_text": "🔒 Paid text requires a Go, Plus, Pro, or MAX subscription.",
-        "locked_toast_img": "🔒 Paid images require a Go, Plus, Pro, or MAX subscription.",
-        "wallet_title": "👛 <b>Drn AI Wallet & Token Store</b>",
-        "wallet_bal": "💰 Current balance: <b>{bal:.1f} tokens</b>",
-        "wallet_purchased": "➕ Total purchased: {val:.1f} tokens",
-        "wallet_spent": "➖ Total spent: {val:.1f} tokens",
-        "wallet_stats": "💬 VIP messages: {txt} | 🖼 VIP images: {img}",
-        "wallet_no_tx": "No transactions yet.",
-        "wallet_recent_tx": "<b>Last 5 Transactions</b>",
-        "wallet_rate": "💳 Base rate: <b>{rate:,} Rial</b> / token",
-        "wallet_refresh": "🔄 Refresh Balance",
-        "wallet_promo_btn": "🎟 Redeem Promo Code",
-        "wallet_ref_btn": "🤝 My Referral Link",
-        "wallet_promo_prompt": "🎟 <b>Promo / Gift Code</b>\n\nSend your promo code in the next message.",
-        "wallet_ref_text": "🤝 <b>Referral Program</b>\n\nYour invite link:\n<code>{link}</code>\n\n🎁 Earn <b>{bonus} tokens</b> after your friend's first approved purchase.",
+        "locked_body": "Activate a Go, Plus, or Pro monthly subscription to unlock paid models.",
+        "locked_toast_text": "🔒 Paid text requires a Go, Plus, or Pro subscription.",
+        "locked_toast_img": "🔒 Paid images require a Go, Plus, or Pro subscription.",
+        "wallet_title": "<b>Drn AI subscriptions & rolling usage credits</b>",
+        "wallet_bal": "Usage is included in daily subscription quotas.",
+        "wallet_purchased": "Historical purchase records are retained in the financial ledger.",
+        "wallet_spent": "Historical usage records are retained in the financial ledger.",
+        "wallet_stats": "Subscription usage statistics",
+        "wallet_no_tx": "No subscription payment history yet.",
+        "wallet_recent_tx": "<b>Last 5 subscription payments</b>",
+        "wallet_rate": "Pricing is based on the selected subscription tier.",
+        "wallet_refresh": "🔄 Refresh Subscription",
+        "wallet_promo_btn": "Wallet promo codes disabled",
+        "wallet_ref_btn": "Referral rewards disabled",
+        "wallet_promo_prompt": "Wallet promo codes are disabled.",
+        "wallet_ref_text": "Referral rewards and wallet credits are disabled.",
         "terms_title": "📜 <b>Drn AI Terms, Pricing & Privacy</b>",
         "reset_done": "✅ Chat reset.\nPrevious messages were erased and the model no longer remembers them.",
         "choose_start": "Use /start to pick Text Chat or Image Studio first.",
         "busy_msg": "⏳ Your previous request is still running; please wait.",
         "preparing_reply": "⏳ Preparing response from {model}{ws}...",
         "ws_active": " · 🌐 Web ON",
-        "cost_msg_footer": "\n\n💰 Message cost: {cost} tokens | Balance: {bal} tokens",
-        "cost_img_footer": "💰 Image cost: {cost} tokens | Balance: {bal} tokens",
+        "cost_msg_footer": "\n\nMessage usage is included in your daily subscription quota.",
+        "cost_img_footer": "Image usage is included in your daily subscription quota.",
         "web_sources": "\n\n🌐 <b>Web Search Sources:</b>",
         "img_done_caption": "✅ Image generated\nModel: {model}",
         "img_wait_paid": "⏳ Image request sent; please wait...",
@@ -1015,7 +1047,7 @@ L10N = {
         "txt_free_cooldown": "⏱ Free text cooldown: wait {left}s before sending another message.",
         "img_free_limit": "📅 Daily free image limit ({lim}) reached; resets at 00:00 Tehran time.\nYou can use VIP image models.",
         "txt_free_limit": "📅 Daily free text limit ({lim}) reached; resets at 00:00 Tehran time.\nYou can use VIP text models.",
-        "insufficient_bal": "A Go, Plus, Pro, or MAX subscription is required for paid models.",
+        "insufficient_bal": "A Go, Plus, or Pro subscription is required for paid models.",
         "err_prefix": "⚠️ Error:\n{msg}",
         "no_answer": "No response received; please try again.",
         "admin_pw_prompt": "🔐 Send the admin panel password:",
@@ -1036,18 +1068,18 @@ L10N = {
         "img_fetch_err": "⚠️ Failed to fetch top 7 free image models.\n\nDetails: {detail}",
         "img_no_model": "Select a paid model from the Image Studio menu first.",
         "img_pick_paid_btn": "Select Paid Model",
-        "img_min_bal": "⛔ At least {need:.0f} tokens are required for this model.\nBalance: {bal:.1f} tokens.\nTop up in Wallet; no API key needed.",
+        "img_min_bal": "⛔ This image model requires an eligible paid subscription. Upgrade your plan to continue.",
         "img_reserve_msg": "⏳ Image request sent; please wait...",
-        "img_no_cost_info": "ℹ️ Image received; no balance was deducted.",
+        "img_no_cost_info": "ℹ️ Image usage is included in your daily subscription quota.",
         "img_free_no_url": "Image output received, but URL format is unrecognized.",
         "img_free_pending": "⏳ Image is still queued or processing.\nDo not resend; use /jobs to check.\nID: {job_id}",
         "img_free_failed": "⚠️ Image generation did not complete.\n{err}\nID: {job_id}",
         "img_free_err": "⚠️ Image request error:\n{err}",
         "txt_no_rate": "⛔ No valid rate configured for this model; request cancelled.",
-        "txt_min_bal": "⛔ Insufficient balance; at least {need} tokens are required for this model.\nBuy tokens in Wallet; no API key needed.",
+        "txt_min_bal": "⛔ This model requires a paid subscription. Upgrade to Go, Plus or Pro.",
         "vip_daily_cap": "⛔ Daily VIP limit ({lim} tokens) reached. Remaining today: {rem:.1f} tokens.",
         "txt_trunc_notice": "\n\n✂️ Response hit length limit; reply \"continue\" to resume.",
-        "txt_trunc_wallet": " (Top up Wallet for longer replies.)",
+        "txt_trunc_wallet": " (Upgrade your subscription for a higher response limit.)",
         "txt_free_last": "\n\n🎁 That was your last free message today.",
         "txt_free_rem": "\n\n🎁 {rem} free messages left today.",
         "jobs_none": "No pending or queued image jobs found.",
@@ -1057,16 +1089,16 @@ L10N = {
         "jobs_done_cap": "✅ Image ready | Job: {job_id}",
         "jobs_unknown_fmt": "Result {job_id} is ready, but image format is unrecognized.",
         "jobs_err": "Checking {job_id} failed: {err}",
-        "invoice_title": "🧾 <b>VIP Top-Up Invoice #{req_id}</b>\n\nPackage: <b>{tokens} tokens</b>\nAmount due: <b>{amount:,} Rial</b>\n(Transfer this exact amount for faster approval)\n\n💳 Payment details:\n<code>{bank}</code>\n\nAfter transferring, tap \"I Have Paid\". No tracking code is needed.",
+        "invoice_title": "🧾 <b>Subscription invoice #{req_id}</b>\n\nPlan: <b>{plan}</b>\nAmount due: <b>{amount:,} Rial</b>\n\n💳 Payment details:\n<code>{bank}</code>\n\nAfter paying, tap \"I Have Paid\".",
         "paid_btn": "✅ I Have Paid",
         "cancel_invoice_btn": "🗑 Cancel Invoice",
-        "back_to_wallet": "↩️ Back to Wallet",
-        "invoice_submitted": "✅ Receipt for invoice #{req_id} recorded. Tokens will be credited after review.",
+        "back_to_wallet": "↩️ Back to subscriptions",
+        "invoice_submitted": "✅ Subscription invoice #{req_id} submitted. Your plan will activate after review; usage is included in rolling usage credits.",
         "invoice_cancelled": "🗑 Invoice #{req_id} cancelled.",
-        "buy_new_pack": "👛 Buy New Pack",
-        "pay_approved_user": "✅ Payment approved! {tokens} tokens added to your wallet.",
+        "buy_new_pack": "View subscription plans",
+        "pay_approved_user": "✅ Subscription payment approved; usage is included in your daily plan quotas.",
         "pay_rejected_user": "❌ Payment request #{req_id} was not approved. Contact support.",
-        "ref_bonus_user": "🎉 Your invited friend completed their first purchase! {bonus} bonus tokens added to your wallet.",
+        "ref_bonus_user": "Referral rewards are disabled; subscription quotas remain unchanged.",
         "free_list_err": "⚠️ Failed to fetch free models.\n{err}",
         "retry_btn": "↻ Retry",
         "no_cat_models": "No models found in category \"{cat}\" for this provider.",
@@ -1087,12 +1119,12 @@ L10N = {
         "img_settle_desc": "Image settlement {model}; src={src}; wallet_tenths={tenths}; {note}",
         "img_done_cap_short": "✅ Image generated\nModel: {model}",
         "img_refund_err": "Image refund for failed KayaAI image",
-        "img_free_limit_btn": "👛 Wallet",
+        "img_free_limit_btn": "👑 Subscription",
         "img_free_job_cap": "Generated | Job: {job_id}",
         "img_free_bad_url": "Image received, but URL format is unrecognized.",
         "img_free_err_prefix": "⚠️ Image error:\n{err}",
         "txt_no_rate_msg": "⛔ No valid rate configured for this model; request not sent.",
-        "txt_min_bal_msg": "⛔ Insufficient balance; at least {need} tokens are required for this model.\nBuy tokens in Wallet; no API key required.",
+        "txt_min_bal_msg": "⛔ This model requires an eligible paid subscription. Upgrade your plan to continue.",
         "txt_reserve_desc": "Temporary KayaAI text reservation; model={model}",
         "txt_refund_nocost": "Text refund; no valid cost or usage",
         "txt_no_cost_err": "Cost details were not received for this reply; no balance was charged and reservation was released.",
@@ -1100,14 +1132,14 @@ L10N = {
         "txt_refund_err": "Refund for failed KayaAI text message",
         "err_402": "\n\n⚠️ Insufficient credit or budget for this provider.",
         "err_429": "\n\n⚠️ Rate limit or quota temporarily reached.",
-        "err_401": "\n\n⚠️ If using a paid model, check wallet balance and service status.",
+        "err_401": "\n\n⚠️ Check your subscription quota and service status.",
         "admin_approve_btn": "✅ Approve",
         "admin_reject_btn": "❌ Reject",
         "admin_panel_btn": "🔐 Admin Panel",
         "admin_backup_done": "✅ Backup created: {path}",
-        "admin_promo_usage": "Usage: /promo CODE TOKENS [MAX_USES]",
+        "admin_promo_usage": "Wallet promo codes are disabled; subscription pricing is managed through subscription invoices.",
         "admin_promo_bad_num": "Invalid numeric values.",
-        "admin_promo_ok": "✅ Promo code {code} ({tokens} tokens, max {max_uses}) activated.",
+        "admin_promo_ok": "Wallet promo codes are disabled.",
         "admin_no_ledger": "No paid ledger entries yet.",
         "admin_no_payments": "No pending payments.",
         "admin_pay_item": "💳 Request #{id} | User {uid}\n{tokens} tokens | {amount:,} Rial",
@@ -1139,8 +1171,8 @@ def wallet_balance(user_id):
         r=c.execute("SELECT * FROM wallets WHERE user_id=?", (user_id,)).fetchone()
     return r
 
-def wallet_reserve(user_id, tenths, kind, description):
-    """Atomically debit before a paid request; caller refunds on provider failure."""
+def wallet_reserve(user_id, tenths, kind, description, *, retain_on_recovery=False, model="unknown", started_at=None):
+    """Atomically reserve funds; optionally persist a recovery guard for streamed requests."""
     tenths = int(tenths)
     if tenths <= 0:
         return False
@@ -1157,9 +1189,18 @@ def wallet_reserve(user_id, tenths, kind, description):
                   (user_id,-tenths,kind,description,now))
         hold_id = c.execute("INSERT INTO wallet_holds(user_id,tenths,kind,created_at) VALUES(?,?,?,?)",
                             (user_id, tenths, kind, now)).lastrowid
+        if retain_on_recovery:
+            # Keep the hold protected even if the process dies before the first SSE delta
+            # or before the provider's final usage chunk arrives.
+            c.execute("""INSERT OR IGNORE INTO billing_reconciliations
+                (hold_id,user_id,kind,model,started_at,response_id,usage_json,reserved_tenths,
+                 delivered,status,detail,created_at)
+                VALUES(?,?,?,?,?,'','{}',?,0,'pending',?,?)""",
+                (int(hold_id),int(user_id),str(kind),str(model),str(started_at or now),tenths,
+                 "stream request in progress; provider usage not yet confirmed",now))
     return hold_id
 
-def wallet_refund(user_id, tenths, kind, description, refund_key=None, hold_id=None):
+def wallet_refund(user_id, tenths, kind, description, refund_key=None, hold_id=None, *, resolve_reconciliation=True):
     tenths = int(tenths)
     if tenths <= 0:
         return False
@@ -1179,6 +1220,10 @@ def wallet_refund(user_id, tenths, kind, description, refund_key=None, hold_id=N
                   (tenths, tenths, 1 if kind == 'text' else 0, 1 if kind == 'image' else 0, user_id))
         c.execute("INSERT INTO wallet_transactions(user_id,delta_tenths,kind,description,created_at) VALUES(?,?,?,?,?)",
                   (user_id, tenths, 'refund', description, now))
+        if hold_id is not None and resolve_reconciliation:
+            c.execute("""UPDATE billing_reconciliations SET status='resolved',resolved_at=?,
+                detail=CASE WHEN COALESCE(detail,'')='' THEN 'reservation refunded' ELSE detail || '; reservation refunded' END
+                WHERE hold_id=? AND status='pending'""", (now, int(hold_id)))
     return True
 
 def recover_wallet_holds():
@@ -1257,42 +1302,16 @@ def record_paid_ledger(user_id: int, kind: str, model: str, source: str,
         )
 
 def wallet_text(user_id, lang="fa"):
-    row = wallet_balance(int(user_id))
-    bal = int(row["balance_tenths"] or 0) / 10.0
-    purchased = int(row["purchased_tenths"] or 0) / 10.0
-    spent = int(row["spent_tenths"] or 0) / 10.0
-    with db() as c:
-        tx = c.execute("SELECT delta_tenths,kind,description,created_at FROM wallet_transactions WHERE user_id=? ORDER BY id DESC LIMIT 5", (int(user_id),)).fetchall()
-        pending = c.execute("SELECT COUNT(*) FROM billing_reconciliations WHERE user_id=? AND status='pending'", (int(user_id),)).fetchone()[0]
-    lines = []
-    for r in tx:
-        sign = "+" if int(r["delta_tenths"]) >= 0 else ""
-        lines.append(f"• {sign}{int(r['delta_tenths'])/10:.1f} توکن | {html_escape(str(r['kind']))} | {html_escape(str(r['description'])[:70])}")
-    if lang == "en":
-        recent = "\n".join(lines) if lines else "No transactions yet."
-        return (f"<b>Drn Wallet</b>\n\nBalance: <b>{bal:,.1f} Drn</b>\nPurchased: {purchased:,.1f}\nSpent: {spent:,.1f}\n\n"
-                f"Token rate: {TOKEN_PRICE_RIAL:,} IRR per Drn\nPending billing reviews: {pending}\n\nRecent transactions:\n{recent}\n\n"
-                "Subscriptions unlock model access only. Paid model usage is deducted separately from this wallet.")
-    recent = "\n".join(lines) if lines else "هنوز تراکنشی ثبت نشده است."
-    return (f"<b>کیف پول توکن Drn</b>\n\nموجودی: <b>{bal:,.1f} توکن Drn</b>\nمجموع خرید: {purchased:,.1f}\nمجموع مصرف: {spent:,.1f}\n\n"
-            f"نرخ شارژ: هر توکن {TOKEN_PRICE_RIAL:,} ریال\nدرخواست‌های در انتظار تطبیق مالی: {pending}\n\n۵ تراکنش اخیر:\n{recent}\n\n"
-            "اشتراک فقط دسترسی مدل‌ها را باز می‌کند؛ هزینه مدل‌های پولی جداگانه از این کیف پول کسر می‌شود.")
+    """Compatibility shim: customer wallet screens now lead to subscriptions."""
+    return subscription_text(user_id, lang=lang)
 
 def wallet_keyboard(lang="fa"):
+    """No customer top-up UI; retain legacy wallet ledger internally."""
     is_en = lang == "en"
-    packs = (100, 500, 1000, 5000)
-    rows = []
-    for amount in packs:
-        label = f"{amount:,} Drn · {amount*TOKEN_PRICE_RIAL:,} IRR" if is_en else f"شارژ {amount:,} توکن · {amount*TOKEN_PRICE_RIAL:,} ریال"
-        rows.append([InlineKeyboardButton(label, callback_data=f"wallet:buy:{amount}")])
-    rows.extend([
-        [InlineKeyboardButton("🎟 Promo code" if is_en else "کد 🎟 هدیه", callback_data="wallet:promo"),
-         InlineKeyboardButton("🤝 Referral" if is_en else "دعوت 🤝 دوستان", callback_data="wallet:ref")],
-        [InlineKeyboardButton("🔄 Refresh" if is_en else "به‌روزرسانی 🔄", callback_data="wallet")],
+    return InlineKeyboardMarkup([
         [InlineKeyboardButton("👑 Subscription" if is_en else "اشتراک 👑", callback_data="subscriptions")],
         [InlineKeyboardButton(t(lang, "main_menu_btn"), callback_data="home")],
     ])
-    return InlineKeyboardMarkup(rows)
 
 def wallet_invoice_keyboard(lang="fa", request_id=0, pay_url=None):
     """Inline actions shown after a monthly subscription is selected."""
@@ -1395,14 +1414,14 @@ def set_image_model(user_id: int, model: str, provider: str = "horde"):
                   (user_id, provider, model))
 
 KAYA_IMAGE_MODELS = [
-    ("google/gemini-3.1-flash-lite-image", "⚡ Gemini 3.1 Flash Lite Image · اقتصادی"),
-    ("google/gemini-nano-banana-3", "🍌 Nano Banana 3 · پیشرفته"),
-    ("openai/gpt-5.4-image-2", "🎨 GPT-5.4 Image 2 · MAX"),
+    ("google/gemini-3.1-flash-lite-image", "⚡ Gemini 3.1 Flash Lite Image · GO"),
+    ("google/gemini-nano-banana-3", "🍌 Nano Banana 3 · PLUS"),
+    ("openai/gpt-5.4-image-2", "🎨 GPT-5.4 Image 2 · PRO"),
 ]
 KAYA_IMAGE_MODELS_EN = [
-    ("google/gemini-3.1-flash-lite-image", "⚡ Gemini 3.1 Flash Lite Image · Efficient"),
-    ("google/gemini-nano-banana-3", "🍌 Nano Banana 3 · Advanced"),
-    ("openai/gpt-5.4-image-2", "🎨 GPT-5.4 Image 2 · MAX"),
+    ("google/gemini-3.1-flash-lite-image", "⚡ Gemini 3.1 Flash Lite Image · GO"),
+    ("google/gemini-nano-banana-3", "🍌 Nano Banana 3 · PLUS"),
+    ("openai/gpt-5.4-image-2", "🎨 GPT-5.4 Image 2 · PRO"),
 ]
 def get_kaya_image_models(lang="fa"):
     return KAYA_IMAGE_MODELS_EN if lang == "en" else KAYA_IMAGE_MODELS
@@ -1915,6 +1934,16 @@ def record_usage(user_id, provider, model, kind, usage=None, status="ok", detail
             return None
     actual_cost_credits = valid_cost(actual_cost_credits)
     actual_cost_toman = valid_cost(actual_cost_toman)
+    try:
+        model_factor, factor_source = usage_model_credit_factor(
+            model, kind, usage,
+            actual_cost_credits=actual_cost_credits,
+            actual_cost_toman=actual_cost_toman,
+        )
+    except Exception:
+        model_factor, factor_source = 1.0, "safe_default"
+    meter_tag = f"meter_version=2;model_factor={model_factor:.6f};model_factor_source={factor_source}"
+    detail = (str(detail or "")[:800] + " [drn_usage:" + meter_tag + "]").strip()
     with db() as c:
         c.execute("""INSERT INTO usage
         (ts,user_id,provider,model,kind,prompt_tokens,completion_tokens,total_tokens,
@@ -1947,33 +1976,22 @@ def model_usage_summary(user_id):
             FROM usage WHERE user_id=? AND model IS NOT NULL
             GROUP BY provider, model ORDER BY ok DESC, n DESC LIMIT 12""", (user_id,)).fetchall()
 
-def save_horde_job(job_id, user_id, chat_id, model, prompt, quota_plan=None, quota_day=None):
-    """Persist a provider job without ever resetting an existing terminal state."""
-    if quota_plan is None:
-        quota_plan = current_subscription_plan(int(user_id))
-    if quota_day is None:
-        quota_day = tehran_day()
+def save_horde_job(job_id, user_id, chat_id, model, prompt):
     with db() as c:
-        c.execute("""INSERT INTO horde_jobs
-            (job_id,user_id,chat_id,model,prompt,created_at,status,quota_plan,quota_day)
-            VALUES(?,?,?,?,?,?, 'pending',?,?)
-            ON CONFLICT(job_id) DO NOTHING""",
-            (str(job_id), int(user_id), int(chat_id), model or '', str(prompt)[:500],
-             datetime.now(timezone.utc).isoformat(), quota_plan, quota_day))
+        c.execute("""INSERT OR REPLACE INTO horde_jobs
+            (job_id,user_id,chat_id,model,prompt,created_at,status)
+            VALUES(?,?,?,?,?,?, 'pending')""",
+            (job_id, user_id, chat_id, model or '', prompt[:500], datetime.now(timezone.utc).isoformat()))
 
 def pending_horde_jobs(user_id):
     with db() as c:
         return c.execute("SELECT * FROM horde_jobs WHERE user_id=? AND status='pending' ORDER BY created_at", (user_id,)).fetchall()
 
 def finish_horde_job(job_id, status, detail=''):
-    """Finalize a claimed or pending job once; delivery workers claim as 'delivering'."""
     with db() as c:
-        cur = c.execute("UPDATE horde_jobs SET status=? WHERE job_id=? AND status IN ('pending','delivering')",
-                        (str(status), str(job_id)))
-        if cur.rowcount == 1:
-            c.execute("UPDATE usage SET status=?, detail=? WHERE provider='horde' AND kind='image' AND detail=?",
-                      (status, (detail or f'job={job_id}')[:1000], f'job={job_id}'))
-        return cur.rowcount == 1
+        c.execute("UPDATE horde_jobs SET status=? WHERE job_id=?", (status, job_id))
+        c.execute("UPDATE usage SET status=?, detail=? WHERE provider='horde' AND kind='image' AND detail=?",
+                  (status, (detail or f'job={job_id}')[:1000], f'job={job_id}'))
 
 def save_quota_snapshot(provider, remaining_requests, remaining_tokens):
     with db() as c:
@@ -2041,7 +2059,7 @@ def main_menu(user_id=None, lang="fa"):
             InlineKeyboardButton("🖼 Image Studio" if is_en else "ساخت 🖼 تصویر", callback_data="image"),
         ],
         [
-            InlineKeyboardButton("👑 Subscription & Drn Wallet" if is_en else "اشتراک و کیف پول 👑 Drn", callback_data="subscriptions"),
+            InlineKeyboardButton("👑 Subscription & Usage Credits" if is_en else "اشتراک و سهمیه روزانه 👑 Drn", callback_data="subscriptions"),
         ],
         [InlineKeyboardButton("📜 Terms & Privacy" if is_en else "قوانین 📜 و حریم خصوصی", callback_data="terms")],
         [
@@ -2089,29 +2107,27 @@ KAYA_PLUS_ONLY_TEXT_IDS = {
     "deepseek/deepseek-v4.1-flash-1017",
 }
 KAYA_PLUS_TEXT_IDS = KAYA_GO_TEXT_IDS | KAYA_PLUS_ONLY_TEXT_IDS
-# Pro adds Astra and Fable 5.2; MAX inherits all Pro models.
+# Pro includes all supported premium text models.
 KAYA_PRO_ONLY_TEXT_IDS = {
     "anthropic/claude-sonnet-5.6",
     "openai/gpt-6.3-astra",
     "anthropic/claude-fable-5.2",
 }
-KAYA_MAX_ONLY_TEXT_IDS = set()
 KAYA_PRO_TEXT_IDS = KAYA_PLUS_TEXT_IDS | KAYA_PRO_ONLY_TEXT_IDS
-KAYA_MAX_TEXT_IDS = KAYA_PRO_TEXT_IDS | KAYA_MAX_ONLY_TEXT_IDS
-KAYA_ALLOWED_MODEL_IDS = KAYA_MAX_TEXT_IDS
+KAYA_ALLOWED_MODEL_IDS = KAYA_PRO_TEXT_IDS
 
 def get_kaya_fixed_models(lang="fa", user_id=None):
-    """Return only the six explicitly approved subscription text models.
+    """Return only the eight explicitly approved subscription text models.
 
     The full provider catalog is synchronized separately for price discovery;
     catalog membership never grants visibility or entitlement.
     """
     return list(KAYA_FIXED_MODELS_EN if lang == "en" else KAYA_FIXED_MODELS)
-KAYA_GO_IMAGE_IDS = set()
-KAYA_PLUS_IMAGE_IDS = {"google/gemini-3.1-flash-lite-image"}
-# Plus includes Gemini 3.1; Pro and MAX additionally include Nano Banana 3.
-KAYA_PRO_IMAGE_IDS = KAYA_PLUS_IMAGE_IDS | {"google/gemini-nano-banana-3"}
-KAYA_MAX_IMAGE_IDS = KAYA_PRO_IMAGE_IDS | {"openai/gpt-5.4-image-2"}
+KAYA_GO_IMAGE_IDS = {"google/gemini-3.1-flash-lite-image"}
+KAYA_PLUS_IMAGE_IDS = {"google/gemini-nano-banana-3"}
+KAYA_PRO_ONLY_IMAGE_IDS = {"openai/gpt-5.4-image-2"}
+KAYA_PRO_IMAGE_IDS = KAYA_GO_IMAGE_IDS | KAYA_PLUS_IMAGE_IDS | KAYA_PRO_ONLY_IMAGE_IDS
+
 
 def is_web_search_globally_enabled(context=None) -> bool:
     # Global control is configuration-only; administrators no longer have a panel lock.
@@ -2139,38 +2155,38 @@ def vip_promo_banner(mode: str = "text", web_search_mode: str = "auto", badge: s
         if mode == "image":
             return (
                 f"🌟 <b>VIP Image Perks (v{BOT_VERSION})</b>\\n\\n"
-                "• Go: Gemini 3.1 Flash Lite Image\\n• Pro: + Nano Banana 3\\n• MAX: + GPT-5.4 Image 2\\n"
+                "• GO: Gemini 3.1 Flash Lite Image\\n• PLUS: + Nano Banana 3\\n• PRO: + GPT-5.4 Image 2\\n"
                 "• 🎨 Image generation & editing\\n"
-                "• Paid image cost is deducted from the Drn balance."
+                "• Image generation is included in your plan’s daily image quota."
             )
         return (
             f"🌟 <b>VIP Text Perks (v{BOT_VERSION})</b>\\n\\n"
             "• Go: GPT-5 Nano & DeepSeek V4.1 Flash 1214\\n"
             "• Plus: + GPT-6 Luna, Claude Haiku 5.5 & DeepSeek V4.1 Flash 1017\\n"
-            "• Pro / MAX: + Sonnet 5.6, GPT-6.3 Astra & Fable 5.2\\n"
-            "• 🛡️ Post-response settlement & automatic error refunds\\n"
+            "• Pro: + Sonnet 5.6, GPT-6.3 Astra & Fable 5.2\\n"
+            "• 🛡️ Subscription-based rolling usage credits; no per-request wallet debit\\n"
             f"• 🔎 Web search (VIP text): <b>{ws_label}</b>"
         )
     ws_label = badge or {"auto": "هوشمند (خودکار)", "on": "همیشه روشن", "off": "خاموش"}.get(web_search_mode, "هوشمند (خودکار)")
     if mode == "image":
         return (
             f"<b>امکانات 🌟 ویژه VIP تصویر (نسخه {BOT_VERSION})</b>\\n\\n"
-            "• Go: Gemini 3.1 Flash Lite Image\\n• Pro: + Nano Banana 3\\n• MAX: + GPT-5.4 Image 2\\n"
+            "• GO: Gemini 3.1 Flash Lite Image\\n• PLUS: + Nano Banana 3\\n• PRO: + GPT-5.4 Image 2\\n"
             "• 🎨 تولید و ویرایش تصویر\\n"
-            "• هزینه تصویر پولی از موجودی توکن Drn کسر می‌شود."
+            "• تولید تصویر از سهمیه روزانه تصویر پلن انجام می‌شود."
         )
     return (
         f"<b>امکانات 🌟 ویژه VIP متن (نسخه {BOT_VERSION})</b>\\n\\n"
         "• Go: GPT-5 Nano و DeepSeek V4.1 Flash 1214\\n"
         "• Plus: + GPT-6 Luna، Claude Haiku 5.5 و DeepSeek V4.1 Flash 1017\\n"
-        "• Pro / MAX: + Sonnet 5.6، GPT-6.3 Astra و Fable 5.2\\n"
-        "• 🛡️ تسویه فقط پس از پاسخ واقعی و برگشت خودکار رزرو در خطا\\n"
+        "• Pro: + Sonnet 5.6، GPT-6.3 Astra و Fable 5.2\\n"
+        "• 🛡️ مصرف از سهمیه روزانه اشتراک؛ بدون کسر کیف پول\\n"
         f"• 🔎 جست‌وجوی وب (فقط متن VIP): <b>{ws_label}</b>"
     )
 
 KAYA_TEXT_MODEL_DESCRIPTIONS = {
-    "openai/gpt-6-luna": "مدل سریع و روزمره ChatGPT 6 Luna؛ از اشتراک Go به بالا فعال است.",
-    "anthropic/claude-haiku-5.5": "Claude Haiku 5.5؛ مدل سریع و سبک برای پاسخ‌گویی روزمره؛ از اشتراک Go به بالا فعال است.",
+    "openai/gpt-6-luna": "مدل سریع و روزمره ChatGPT 6 Luna؛ از اشتراک Plus به بالا فعال است.",
+    "anthropic/claude-haiku-5.5": "Claude Haiku 5.5؛ مدل سریع و سبک برای پاسخ‌گویی روزمره؛ از اشتراک Plus به بالا فعال است.",
     "deepseek/deepseek-v4.1-flash-1017": "DeepSeek V4.1 Flash 1017؛ مدل فوق‌سریع ⚡ و به‌صرفه برای تولید محتوا، پاسخ‌گویی روزمره و کارهای پرتکرار.",
     "anthropic/claude-sonnet-5.6": "استدلال 🧠 قوی، کمک کدنویسی، نگارش بلند و پیروی دقیق از دستور؛ مناسب کار حرفه‌ای و متن‌های ساخت‌یافته.",
     "openai/gpt-6.3-astra": "پرچم‌دار 🎯 تحلیل، استدلال چندمرحله‌ای، معماری نرم‌افزار و نگارش دقیق؛ بهترین گزینه برای کارهای حساس و تجاری.",
@@ -2180,15 +2196,16 @@ KAYA_TEXT_MODEL_DESCRIPTIONS = {
 KAYA_TEXT_MODEL_DESCRIPTIONS.update({'openai/gpt-5-nano': 'GPT-5 Nano؛ مدل سریع و اقتصادی برای کارهای روزمره؛ ویژه Go و بالاتر.', 'deepseek/deepseek-v4.1-flash-1214': 'DeepSeek V4.1 Flash 1214؛ مدل سریع و اقتصادی؛ ویژه Go و بالاتر.'})
 
 KAYA_IMAGE_MODEL_DESCRIPTIONS_EN = {
-    "⚡ Gemini 3.1 Flash Lite Image · Fast & Efficient": "Gemini 3.1 Flash Lite Image for fast, economical everyday image generation; included in Plus and higher.",
-    "🍌 Nano Banana 3 · Advanced Quality & Editing": "Premium image model included in Pro and MAX for high-quality generation and precise editing.",
+    "⚡ Gemini 3.1 Flash Lite Image · GO": "The lowest-cost paid image model; included in Go and higher.",
+    "🍌 Nano Banana 3 · PLUS": "Advanced image generation and editing; included in Plus and higher.",
+    "🎨 GPT-5.4 Image 2 · PRO": "Premium image generation model included in Pro.",
 }
 
-KAYA_IMAGE_MODEL_DESCRIPTIONS_EN.update({'🎨 GPT-5.4 Image 2 · MAX': 'GPT-5.4 Image 2 image generation; included in MAX.'})
+KAYA_IMAGE_MODEL_DESCRIPTIONS_EN.update({'🎨 GPT-5.4 Image 2 · Pro': 'GPT-5.4 Image 2 image generation; included in Pro.'})
 
 KAYA_TEXT_MODEL_DESCRIPTIONS_EN = {
-    "openai/gpt-6-luna": "Fast everyday ChatGPT 6 Luna model; included in Go and higher.",
-    "anthropic/claude-haiku-5.5": "Claude Haiku 5.5: fast, lightweight everyday assistance; included in Go and higher.",
+    "openai/gpt-6-luna": "Fast everyday ChatGPT 6 Luna model; included in Plus and higher.",
+    "anthropic/claude-haiku-5.5": "Claude Haiku 5.5: fast, lightweight everyday assistance; included in Plus and higher.",
     "deepseek/deepseek-v4.1-flash-1017": "DeepSeek V4.1 Flash 1017: ⚡ fast and economical for content creation, daily chat and high-volume tasks.",
     "anthropic/claude-sonnet-5.6": "🧠 Strong reasoning, coding help, long-context writing and careful instruction following.",
     "openai/gpt-6.3-astra": "🎯 Flagship model for deep analysis, multi-step reasoning, software architecture & accurate writing.",
@@ -2198,42 +2215,46 @@ KAYA_TEXT_MODEL_DESCRIPTIONS_EN = {
 KAYA_TEXT_MODEL_DESCRIPTIONS_EN.update({'openai/gpt-5-nano': 'GPT-5 Nano: fast, economical everyday model; included in Go and higher.', 'deepseek/deepseek-v4.1-flash-1214': 'DeepSeek V4.1 Flash 1214: fast, economical model; included in Go and higher.'})
 
 KAYA_IMAGE_MODEL_DESCRIPTIONS = {
-    "⚡ Gemini 3.1 Flash Lite Image · سریع و اقتصادی": "مدل Gemini 3.1 Flash Lite Image برای تولید سریع و اقتصادی تصویر؛ در اشتراک Plus و بالاتر فعال است.",
-    "🍌 Nano Banana 3 · کیفیت و ویرایش پیشرفته": "مدل پیشرفته تولید و ویرایش تصویر؛ در اشتراک Pro و MAX فعال است.",
+    "⚡ Gemini 3.1 Flash Lite Image · GO": "ارزان‌ترین مدل پولی تولید تصویر؛ در اشتراک GO و بالاتر فعال است.",
+    "🍌 Nano Banana 3 · PLUS": "مدل پیشرفته تولید و ویرایش تصویر؛ در اشتراک PLUS و بالاتر فعال است.",
+    "🎨 GPT-5.4 Image 2 · PRO": "مدل ممتاز تولید تصویر؛ ویژه اشتراک PRO.",
 }
 
-KAYA_IMAGE_MODEL_DESCRIPTIONS.update({'🎨 GPT-5.4 Image 2 · MAX': 'مدل تصویر GPT-5.4 Image 2؛ ویژه اشتراک MAX.'})
+KAYA_IMAGE_MODEL_DESCRIPTIONS.update({'🎨 GPT-5.4 Image 2 · Pro': 'مدل تصویر GPT-5.4 Image 2؛ ویژه اشتراک Pro.'})
 
 def text_feature_control_rows(user_id, lang="fa"):
-    """Plan-aware text feature controls shared by free and paid model menus."""
+    """Plan-aware feature controls shared by Telegram text-model menus."""
     plan = current_subscription_plan(int(user_id))
-    is_en = (lang == "en")
+    is_en = lang == "en"
     rows = []
-    if plan in ("pro", "max"):
-        thinking = _drn_paid_feature_state_from_user(user_id, "thinking")
-        research = _drn_paid_feature_state_from_user(user_id, "research")
-        ws = subscription_web_search_enabled(user_id)
-        nsfw_locked = subscription_nsfw_locked(user_id, "text")
-        rows.append([
-            InlineKeyboardButton(("🧠 Thinking: ON" if thinking else "🧠 Thinking: OFF") if is_en else ("🧠 حالت تفکر: روشن" if thinking else "🧠 حالت تفکر: خاموش"), callback_data="paid_thinking:toggle"),
-            InlineKeyboardButton(("🔎 Deep Research: ON" if research else "🔎 Deep Research: OFF") if is_en else ("🔎 دیپ ریسرچ: روشن" if research else "🔎 دیپ ریسرچ: خاموش"), callback_data="paid_research:toggle"),
-        ])
-        rows.append([
-            InlineKeyboardButton(("🌐 Web Search: ON" if ws else "🌐 Web Search: OFF") if is_en else ("🌐 وب‌سرچ: روشن" if ws else "🌐 وب‌سرچ: خاموش"), callback_data="paid_ws:toggle"),
-            InlineKeyboardButton(("🔞 NSFW lock: ON" if nsfw_locked else "🔓 NSFW lock: OFF") if is_en else ("🔞 قفل NSFW: روشن" if nsfw_locked else "🔓 قفل NSFW: خاموش"), callback_data="nsfw:text:toggle"),
-        ])
-    elif plan == "plus":
-        ws = subscription_web_search_enabled(user_id)
-        rows.append([InlineKeyboardButton(("🌐 DuckDuckGo Search: ON" if ws else "🌐 DuckDuckGo Search: OFF") if is_en else ("🌐 وب‌سرچ DuckDuckGo: روشن" if ws else "🌐 وب‌سرچ DuckDuckGo: خاموش"), callback_data="paid_ws:toggle")])
-        rows.append([InlineKeyboardButton("🔒 Thinking · Pro+" if is_en else "🔒 حالت تفکر · ویژه Pro و MAX", callback_data="subscriptions")])
-        rows.append([InlineKeyboardButton("🔒 Deep Research · Pro+" if is_en else "🔒 دیپ ریسرچ · ویژه Pro و MAX", callback_data="subscriptions")])
-        rows.append([InlineKeyboardButton("🔒 NSFW · Pro+" if is_en else "🔒 NSFW · ویژه Pro و MAX", callback_data="subscriptions")])
+    paid_text_tier = plan in ("go", "plus", "pro")
+    if paid_text_tier:
+        selected = selected_model(user_id, "kaya")
+        model_ready = selected not in KAYA_ALLOWED_MODEL_IDS or subscription_model_allowed(user_id, selected, "text")
+        if model_ready:
+            thinking = _drn_paid_feature_state_from_user(user_id, "thinking")
+            ws = subscription_web_search_enabled(user_id)
+            rows.append([
+                InlineKeyboardButton(("🧠 Thinking: ON" if thinking else "🧠 Thinking: OFF") if is_en else ("🧠 حالت تفکر: روشن" if thinking else "🧠 حالت تفکر: خاموش"), callback_data="paid_thinking:toggle"),
+                InlineKeyboardButton(("🌐 Web Search: ON" if ws else "🌐 Web Search: OFF") if is_en else ("🌐 وب‌سرچ: روشن" if ws else "🌐 وب‌سرچ: خاموش"), callback_data="paid_ws:toggle"),
+            ])
+        else:
+            rows.append([InlineKeyboardButton("🔒 Select a model available on your plan" if is_en else "🔒 ابتدا یک مدل مجاز پلن خود را انتخاب کن", callback_data="subscriptions")])
     else:
-        rows.append([InlineKeyboardButton("🔒 Web Search · Plus+" if is_en else "🔒 وب‌سرچ · ویژه Plus به بالا", callback_data="subscriptions")])
-        rows.append([InlineKeyboardButton("🔒 Thinking · Pro+" if is_en else "🔒 حالت تفکر · ویژه Pro و MAX", callback_data="subscriptions")])
-        rows.append([InlineKeyboardButton("🔒 Deep Research · Pro+" if is_en else "🔒 دیپ ریسرچ · ویژه Pro و MAX", callback_data="subscriptions")])
-        rows.append([InlineKeyboardButton("🔒 NSFW · Pro+" if is_en else "🔒 NSFW · ویژه Pro و MAX", callback_data="subscriptions")])
+        rows.append([InlineKeyboardButton("🔒 Web Search · GO+" if is_en else "🔒 وب‌سرچ · ویژه GO به بالا", callback_data="subscriptions")])
+        rows.append([InlineKeyboardButton("🔒 Thinking · GO+" if is_en else "🔒 حالت تفکر · ویژه GO به بالا", callback_data="subscriptions")])
+
+    if plan in ("plus", "pro"):
+        nsfw_locked = subscription_nsfw_locked(user_id, "text")
+        rows.append([InlineKeyboardButton(
+            ("🔞 NSFW lock: ON" if nsfw_locked else "🔓 NSFW lock: OFF") if is_en else
+            ("🔞 قفل NSFW: روشن" if nsfw_locked else "🔓 قفل NSFW: خاموش"),
+            callback_data="nsfw:text:toggle"
+        )])
+    else:
+        rows.append([InlineKeyboardButton("🔒 NSFW settings · PLUS+" if is_en else "🔒 تنظیمات NSFW · ویژه PLUS به بالا", callback_data="subscriptions")])
     return rows
+
 
 def _drn_paid_feature_state_from_user(user_id, feature):
     try:
@@ -2255,18 +2276,6 @@ def _drn_set_paid_feature_state(user_id, feature, enabled):
             (int(user_id), str(feature), int(bool(enabled)), datetime.now(timezone.utc).isoformat()))
     return bool(enabled)
 
-def _drn_research_queries(prompt):
-    """Create up to three focused search queries without an extra model/API call."""
-    p = re.sub(r"\\s+", " ", str(prompt or "")).strip()
-    if not p:
-        return []
-    queries = [p[:260]]
-    for suffix in ("official documentation latest updates", "independent analysis sources"):
-        q = (p[:190] + " " + suffix).strip()
-        if q.lower() not in {x.lower() for x in queries}:
-            queries.append(q[:300])
-    return queries[:3]
-
 def kaya_fixed_model_keyboard(user_id, ws_mode: str = "auto", lang="fa", page: int = 0):
     is_en = (lang == "en")
     current = selected_model(user_id, "kaya")
@@ -2278,8 +2287,8 @@ def kaya_fixed_model_keyboard(user_id, ws_mode: str = "auto", lang="fa", page: i
     start = page * page_size
     for idx, (model_id, label) in enumerate(models_ui[start:start+page_size], start):
         required_plan = subscription_model_required_plan(model_id, "text")
-        required = required_plan.upper() if required_plan == "max" else required_plan.title()
-        tier_rank = {"free": 0, "go": 1, "plus": 2, "pro": 3, "max": 4}
+        required = required_plan.upper() if required_plan == "pro" else required_plan.title()
+        tier_rank = {"free": 0, "go": 1, "plus": 2, "pro": 3, }
         locked = " 🔒" if tier_rank.get(plan, 0) < tier_rank.get(required_plan, 2) else ""
         mark = " ✓" if current == model_id else ""
         if model_id in KAYA_PLUS_TEXT_IDS or model_id in KAYA_PRO_TEXT_IDS:
@@ -2438,25 +2447,204 @@ async def chat_completion(provider, messages, model=None, user_id=None, max_toke
     elif provider != "apillmfree" and not cfg["key"]:
         raise RuntimeError(f"کلید {cfg['label']} در فایل .env تنظیم نشده است.")
     model = model or cfg["model"]
-    payload = {"model": model, "messages": messages, "temperature": 0.7, "stream": False}
+    stream_callback = STREAM_DELTA_CALLBACK.get()
+    cancel_event = STREAM_CANCEL_EVENT.get()
+    # KayaAI can attach a final NSFW flag to usage metadata, so keep its output
+    # buffered for locked accounts until that authoritative flag is checked.
+    nsfw_locked = bool(user_id is not None and subscription_nsfw_locked(user_id, "text"))
+    if stream_callback is not None and provider == "kaya" and nsfw_locked:
+        stream_callback = None
+    streaming = stream_callback is not None
+    if cancel_event is not None and cancel_event.is_set():
+        return "", {
+            "_streamed": True,
+            "_stream_cancelled": True,
+            "_stream_output_delivered": False,
+            "_finish_reason": "cancelled",
+        }, model, {}
+    payload = {"model": model, "messages": messages, "temperature": 0.7, "stream": streaming}
+    if streaming and provider == "kaya":
+        # KayaAI usage is needed for exact paid settlement; other providers do not
+        # participate in wallet billing and may not implement stream_options.
+        payload["stream_options"] = {"include_usage": True}
     if provider == "kaya" and max_tokens is not None:
         payload["max_tokens"] = int(max_tokens)
-    timeout = httpx.Timeout(90.0, connect=20.0)
-    async with httpx.AsyncClient(timeout=timeout) as client:
-        resp = await client.post(cfg["base"] + "/chat/completions",
-                                 headers=headers_for(provider), json=payload)
+    timeout = httpx.Timeout(AI_RESPONSE_TIMEOUT_SECONDS, connect=20.0)
+    request_started = time.perf_counter()
+    if streaming:
+        answer_parts = []
+        usage = {}
+        response_id = None
+        returned_model = model
+        finish_reason = None
+        headers = {}
+        try:
+            async with httpx.AsyncClient(timeout=timeout) as client:
+                async with client.stream(
+                    "POST", cfg["base"] + "/chat/completions",
+                    headers=headers_for(provider), json=payload,
+                ) as resp:
+                    headers = resp.headers
+                    if resp.status_code >= 400:
+                        body = await resp.aread()
+                        try:
+                            error_payload = json.loads(body.decode("utf-8", "replace"))
+                        except (TypeError, ValueError):
+                            error_payload = body.decode("utf-8", "replace")
+                        if isinstance(error_payload, dict):
+                            detail = error_payload.get("error") or error_payload.get("detail") or error_payload
+                        else:
+                            detail = error_payload
+                        raise RuntimeError(f"HTTP {resp.status_code}: {str(detail)[:700]}")
+                    line_iterator = resp.aiter_lines().__aiter__()
+                    while True:
+                        next_line_task = asyncio.create_task(line_iterator.__anext__())
+                        cancel_wait_task = asyncio.create_task(cancel_event.wait()) if cancel_event is not None else None
+                        wait_tasks = {next_line_task}
+                        if cancel_wait_task is not None:
+                            wait_tasks.add(cancel_wait_task)
+                        done, _pending = await asyncio.wait(wait_tasks, return_when=asyncio.FIRST_COMPLETED)
+                        if cancel_wait_task is not None and cancel_wait_task in done and cancel_event.is_set():
+                            next_line_task.cancel()
+                            await asyncio.gather(next_line_task, return_exceptions=True)
+                            break
+                        if cancel_wait_task is not None:
+                            cancel_wait_task.cancel()
+                            await asyncio.gather(cancel_wait_task, return_exceptions=True)
+                        try:
+                            line = next_line_task.result()
+                        except StopAsyncIteration:
+                            break
+                        if not line or not line.startswith("data:"):
+                            continue
+                        raw = line[5:].strip()
+                        if raw == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(raw)
+                        except (TypeError, ValueError):
+                            continue
+                        if chunk.get("id"):
+                            response_id = chunk["id"]
+                        if chunk.get("model"):
+                            returned_model = chunk["model"]
+                        if isinstance(chunk.get("usage"), dict):
+                            usage.update(chunk["usage"])
+                        choices = chunk.get("choices") or []
+                        if not choices:
+                            continue
+                        choice = choices[0] if isinstance(choices[0], dict) else {}
+                        if choice.get("finish_reason"):
+                            finish_reason = choice["finish_reason"]
+                        delta = choice.get("delta") or {}
+                        content = delta.get("content") if isinstance(delta, dict) else None
+                        if isinstance(content, list):
+                            content = "".join(
+                                str(part.get("text") or part.get("content") or "")
+                                for part in content if isinstance(part, dict)
+                            )
+                        if isinstance(content, str) and content:
+                            answer_parts.append(content)
+                            candidate_text = "".join(answer_parts)
+                            if nsfw_locked and nsfw_text_detected(candidate_text):
+                                usage["_stream_nsfw_blocked"] = True
+                                if cancel_event is not None:
+                                    cancel_event.set()
+                                break
+                            STREAM_DELTA_EMITTED.set(True)
+                            result = stream_callback(content)
+                            if asyncio.iscoroutine(result):
+                                await result
+        except asyncio.CancelledError:
+            # The API layer signals cancellation through cancel_event; task cancellation is
+            # treated as an interrupted provider stream and never triggers a second provider.
+            if not answer_parts:
+                raise
+            usage["_stream_interrupted"] = True
+        except Exception as exc:
+            if not answer_parts:
+                raise
+            # Once text has reached the client, failover would duplicate or contradict it.
+            usage["_stream_interrupted"] = True
+            usage["_stream_error_type"] = type(exc).__name__
+            PERF_LOG.warning(
+                "provider_stream_interrupted trace=%s provider=%s model=%s emitted_chars=%d error_type=%s",
+                REQUEST_TRACE_ID.get(), provider, returned_model, sum(map(len, answer_parts)), type(exc).__name__,
+            )
+        answer = "".join(answer_parts)
+        usage["_streamed"] = True
+        usage["_stream_cancelled"] = bool(cancel_event is not None and cancel_event.is_set())
+        usage["_stream_output_delivered"] = bool(answer)
+        usage["_finish_reason"] = finish_reason or ("cancelled" if usage["_stream_cancelled"] else "interrupted" if usage.get("_stream_interrupted") else None)
+        if response_id:
+            usage["_response_id"] = response_id
+        PERF_LOG.info(
+            "provider_stream_finished trace=%s provider=%s model=%s elapsed_ms=%d chars=%d prompt_tokens=%s completion_tokens=%s cancelled=%s interrupted=%s",
+            REQUEST_TRACE_ID.get(), provider, returned_model,
+            int((time.perf_counter() - request_started) * 1000), len(answer),
+            usage.get("prompt_tokens", usage.get("input_tokens", "-")),
+            usage.get("completion_tokens", usage.get("output_tokens", "-")),
+            usage["_stream_cancelled"], bool(usage.get("_stream_interrupted")),
+        )
+        if not answer and not usage and not usage.get("_stream_cancelled"):
+            raise RuntimeError("سرویس مدل پاسخ خالی برگرداند.")
+        return answer, usage, returned_model, headers
+
+    payload["stream"] = False
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            if cancel_event is None:
+                resp = await client.post(cfg["base"] + "/chat/completions",
+                                         headers=headers_for(provider), json=payload)
+            else:
+                request_task = asyncio.create_task(client.post(
+                    cfg["base"] + "/chat/completions",
+                    headers=headers_for(provider), json=payload,
+                ))
+                cancel_task = asyncio.create_task(cancel_event.wait())
+                done, _pending = await asyncio.wait(
+                    {request_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED
+                )
+                if cancel_task in done and cancel_event.is_set():
+                    request_task.cancel()
+                    await asyncio.gather(request_task, return_exceptions=True)
+                    return "", {
+                        "_streamed": True,
+                        "_stream_cancelled": True,
+                        "_stream_output_delivered": False,
+                        "_finish_reason": "cancelled",
+                    }, model, {}
+                cancel_task.cancel()
+                await asyncio.gather(cancel_task, return_exceptions=True)
+                resp = request_task.result()
+    except Exception as exc:
+        PERF_LOG.warning(
+            "provider_request_failed trace=%s provider=%s model=%s elapsed_ms=%d error_type=%s",
+            REQUEST_TRACE_ID.get(), provider, model,
+            int((time.perf_counter() - request_started) * 1000), type(exc).__name__,
+        )
+        raise
+    elapsed_ms = int((time.perf_counter() - request_started) * 1000)
     if resp.status_code >= 400:
+        PERF_LOG.warning(
+            "provider_http_error trace=%s provider=%s model=%s status=%d elapsed_ms=%d",
+            REQUEST_TRACE_ID.get(), provider, model, resp.status_code, elapsed_ms,
+        )
         raise RuntimeError(f"HTTP {resp.status_code}: {parse_error(resp)}")
     data = resp.json()
     choices = data.get("choices") or []
     if not choices:
         detail = data.get("error") or data.get("message") or data
+        PERF_LOG.warning(
+            "provider_empty_choices trace=%s provider=%s model=%s elapsed_ms=%d",
+            REQUEST_TRACE_ID.get(), provider, model, elapsed_ms,
+        )
         raise RuntimeError("پاسخ سرویس مدل پولی فاقد choices است: " + json.dumps(detail, ensure_ascii=False)[:700])
     choice = choices[0] if isinstance(choices[0], dict) else {}
     message = choice.get("message") or {}
     answer = message.get("content") or choice.get("text") or data.get("output_text") or ""
     if isinstance(answer, list):
-        answer = "\n".join(
+        answer = "\\n".join(
             str(x.get("text", x.get("content", x))) if isinstance(x, dict) else str(x)
             for x in answer
         )
@@ -2472,7 +2660,18 @@ async def chat_completion(provider, messages, model=None, user_id=None, max_toke
         detail = f" finish_reason={finish}" if finish else ""
         if refusal:
             detail += f" refusal={str(refusal)[:200]}"
+        PERF_LOG.warning(
+            "provider_empty_answer trace=%s provider=%s model=%s elapsed_ms=%d finish_reason=%s",
+            REQUEST_TRACE_ID.get(), provider, model, elapsed_ms, finish or "-",
+        )
         raise RuntimeError("سرویس مدل پولی پاسخ متنی خالی برگرداند؛" + detail + " لطفاً مدل دیگری را انتخاب کن یا اتصال KayaAI را بررسی کن.")
+    PERF_LOG.info(
+        "provider_response trace=%s provider=%s model=%s elapsed_ms=%d prompt_tokens=%s completion_tokens=%s finish_reason=%s",
+        REQUEST_TRACE_ID.get(), provider, model, elapsed_ms,
+        usage.get("prompt_tokens", usage.get("input_tokens", "-")),
+        usage.get("completion_tokens", usage.get("output_tokens", "-")),
+        usage.get("_finish_reason") or "-",
+    )
     return answer, usage, model, resp.headers
 
 async def inferway_status():
@@ -2664,17 +2863,11 @@ async def image_generate(prompt: str, model: str = "", user_id=None, chat_id=Non
         if not job_id:
             raise RuntimeError("شناسه درخواست تصویر از AI Horde دریافت نشد.")
         if user_id is not None and chat_id is not None:
-            save_horde_job(job_id, user_id, chat_id, model, prompt,
-                           current_subscription_plan(int(user_id)), tehran_day())
+            save_horde_job(job_id, user_id, chat_id, model, prompt)
         deadline = time.monotonic() + HORDE_TIMEOUT_SECONDS
         while time.monotonic() < deadline:
             await asyncio.sleep(max(2, HORDE_POLL_SECONDS))
-            try:
-                state = await horde_check_job(job_id)
-            except Exception as exc:
-                # The provider accepted the job; a polling outage is not a failed generation.
-                # Keep the job and its quota reservation pending for later reconciliation.
-                raise HordePendingError(job_id, "ارتباط موقت با سرویس قطع شد؛ درخواست در صف باقی مانده است. شناسه: " + str(job_id)) from exc
+            state = await horde_check_job(job_id)
             if state["state"] == "faulted":
                 detail = state.get("detail", "علت نامشخص")
                 finish_horde_job(job_id, "error", detail)
@@ -2831,21 +3024,86 @@ async def resolve_kaya_charge(user_id, model, usage, started_at, response_id=Non
     return None, "none", f"no_authoritative_cost; {LAST_SITE_DEBUG}"
 
 
-class _LazyLock:
-    def __init__(self): self._l = None
-    def _get(self):
-        if self._l is None: self._l = asyncio.Lock()
-        return self._l
-    async def acquire(self): return await self._get().acquire()
-    def release(self): self._get().release()
-    async def __aenter__(self): await self.acquire()
-    async def __aexit__(self, *a): self.release()
+class _KayaDBLock:
+    """Cross-process model lock shared by the API and Telegram bot via SQLite."""
 
-_KAYA_LOCKS = {}
+    TTL_SECONDS = 900
+    WAIT_SECONDS = 180
+
+    def __init__(self, model: str):
+        self.model = str(model or "").strip()
+        self.owner = secrets.token_urlsafe(18)
+        self._renew_task = None
+        self._acquired = False
+
+    async def acquire(self):
+        if self._acquired:
+            return True
+        if not self.model:
+            raise ValueError("A model name is required for KayaAI billing lock")
+
+        deadline = time.monotonic() + self.WAIT_SECONDS
+        while True:
+            now = time.time()
+            with db() as c:
+                c.execute("DELETE FROM kaya_model_locks WHERE expires_at<=?", (now,))
+                cur = c.execute(
+                    "INSERT OR IGNORE INTO kaya_model_locks(model,owner,expires_at) VALUES(?,?,?)",
+                    (self.model, self.owner, now + self.TTL_SECONDS),
+                )
+            if cur.rowcount == 1:
+                self._acquired = True
+                self._renew_task = asyncio.create_task(self._renew())
+                return True
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Timed out waiting for shared KayaAI model lock: {self.model}"
+                )
+            await asyncio.sleep(0.25)
+
+    def release(self):
+        if not self._acquired:
+            return
+        self._acquired = False
+        task = self._renew_task
+        self._renew_task = None
+        if task:
+            task.cancel()
+        with db() as c:
+            c.execute(
+                "DELETE FROM kaya_model_locks WHERE model=? AND owner=?",
+                (self.model, self.owner),
+            )
+
+    async def _renew(self):
+        while True:
+            await asyncio.sleep(30)
+            with db() as c:
+                cur = c.execute(
+                    "UPDATE kaya_model_locks SET expires_at=? WHERE model=? AND owner=?",
+                    (time.time() + self.TTL_SECONDS, self.model, self.owner),
+                )
+            if cur.rowcount != 1:
+                return
+
+    async def __aenter__(self):
+        await self.acquire()
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb):
+        task = self._renew_task
+        self.release()
+        if task:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+        return False
+
 
 def kaya_lock(model):
-    # Usage rows are matched by model name, so only same-model requests must queue.
-    return _KAYA_LOCKS.setdefault(str(model), _LazyLock())
+    # Model-level locks are shared by Telegram and Backend processes via SQLite.
+    return _KayaDBLock(str(model or ""))
 
 async def kaya_account_total_used():
     if not KAYA_API_KEY:
@@ -3046,13 +3304,13 @@ def nsfw_text_detected(text: str) -> bool:
     return bool(NSFW_PROMPT_TERMS.search(str(text or "")))
 
 def nsfw_control_button(user_id: int, kind="text", lang="fa"):
-    """Independent text/image lock toggle; only active Plus/Pro/MAX can change it."""
+    """Independent text/image lock toggle; Plus and Pro can change it."""
     kind = "image" if kind == "image" else "text"
     plan = current_subscription_plan(user_id)
     locked = subscription_nsfw_locked(user_id, kind)
     callback = f"nsfw:{kind}:toggle"
-    if plan not in ("pro", "max"):
-        label = ("🔒 Image NSFW · Pro+" if kind == "image" else "🔒 Text NSFW · Pro+") if lang == "en" else ("🔒 قفل NSFW تصویر · Pro+" if kind == "image" else "🔒 قفل NSFW متن · Pro+")
+    if plan not in ("plus", "pro"):
+        label = ("🔒 Image NSFW · Plus+" if kind == "image" else "🔒 Text NSFW · Plus+") if lang == "en" else ("🔒 قفل NSFW تصویر · PLUS+" if kind == "image" else "🔒 قفل NSFW متن · PLUS+")
         return InlineKeyboardButton(label, callback_data="subscriptions")
     if lang == "en":
         section = "Image" if kind == "image" else "Text"
@@ -3065,7 +3323,7 @@ def nsfw_control_button(user_id: int, kind="text", lang="fa"):
 
 def subscription_nsfw_locked(user_id: int, kind="text") -> bool:
     """Fail-closed lock state, stored separately for text and image pipelines."""
-    if current_subscription_plan(user_id) not in ("pro", "max"):
+    if current_subscription_plan(user_id) not in ("plus", "pro"):
         return True
     column = "nsfw_image_locked" if kind == "image" else "nsfw_text_locked"
     with db() as c:
@@ -3076,23 +3334,28 @@ def subscription_nsfw_locked(user_id: int, kind="text") -> bool:
     return True if not row else bool(row[0])
 
 
+def normalize_subscription_plan(raw_plan: str | None) -> str:
+    """Normalize legacy/unknown stored tiers to the supported four-tier catalog."""
+    raw = str(raw_plan or "free").strip().lower()
+    return "free" if raw == "max" else raw if raw in ("free", "go", "plus", "pro") else "free"
+
+
 def current_subscription_plan(user_id: int) -> str:
-    if user_id == ADMIN_ID:
+    if int(user_id) == int(ADMIN_ID):
         return "pro"
     now = datetime.now(timezone.utc).isoformat()
     with db() as c:
         row = c.execute("SELECT plan FROM subscriptions WHERE user_id=? AND expires_at>?", (int(user_id), now)).fetchone()
-    return str(row[0]) if row else "free"
+    return normalize_subscription_plan(str(row[0]) if row else "free")
 
 def subscription_limits(plan: str):
-    """Daily quotas: text and image analysis share one counter; image generation is separate."""
+    """Legacy internal price-audit inputs only; not active chat/image enforcement."""
     return {
-        "free": (10, 1),
-        "go": (30, 3),
-        "plus": (50, 5),
-        "pro": (150, 15),
-        "max": (300, 30),
-    }.get(str(plan or "free").lower(), (10, 1))
+        "free": (10, 10, 1),
+        "go": (30, 30, 3),
+        "plus": (50, 50, 5),
+        "pro": (150, 150, 15),
+    }.get(str(plan or "free").lower(), (10, 10, 1))
 
 def subscription_model_allowed(user_id: int, model: str, kind="text") -> bool:
     plan = current_subscription_plan(user_id)
@@ -3100,21 +3363,20 @@ def subscription_model_allowed(user_id: int, model: str, kind="text") -> bool:
         return False
     if kind == "text":
         if model in KAYA_GO_TEXT_IDS:
-            return plan in ("go", "plus", "pro", "max")
+            return plan in ("go", "plus", "pro")
         if model in KAYA_PLUS_ONLY_TEXT_IDS:
-            return plan in ("plus", "pro", "max")
+            return plan in ("plus", "pro")
         if model in KAYA_PRO_ONLY_TEXT_IDS:
-            return plan in ("pro", "max")
+            return plan == "pro"
         return False
-    if model in KAYA_PLUS_IMAGE_IDS:
-        return plan in ("plus", "pro", "max")
     if model in KAYA_GO_IMAGE_IDS:
-        return plan in ("go", "plus", "pro", "max")
-    if model in (KAYA_PRO_IMAGE_IDS - KAYA_PLUS_IMAGE_IDS):
-        return plan in ("pro", "max")
-    if model in (KAYA_MAX_IMAGE_IDS - KAYA_PRO_IMAGE_IDS):
-        return plan == "max"
+        return plan in ("go", "plus", "pro")
+    if model in KAYA_PLUS_IMAGE_IDS:
+        return plan in ("plus", "pro")
+    if model in KAYA_PRO_ONLY_IMAGE_IDS:
+        return plan == "pro"
     return False
+
 
 def subscription_model_required_plan(model: str, kind="text") -> str:
     if kind == "text":
@@ -3125,269 +3387,560 @@ def subscription_model_required_plan(model: str, kind="text") -> str:
         if model in KAYA_GO_TEXT_IDS:
             return "go"
     else:
-        if model in (KAYA_MAX_IMAGE_IDS - KAYA_PRO_IMAGE_IDS):
-            return "max"
-        if model in (KAYA_PRO_IMAGE_IDS - KAYA_PLUS_IMAGE_IDS):
+        if model in KAYA_PRO_ONLY_IMAGE_IDS:
             return "pro"
+        if model in KAYA_PLUS_IMAGE_IDS:
+            return "plus"
         if model in KAYA_GO_IMAGE_IDS:
             return "go"
     return "plus"
+
 
 def subscription_required_message(model: str, kind="text", lang="fa") -> str:
     required = subscription_model_required_plan(model, kind)
     if lang == "en":
         return (
-            "This model requires MAX. Upgrade to MAX to use it."
-            if required == "max" else
-            "This model requires Pro or MAX. Upgrade to Pro or MAX to use it."
+            "This model requires Pro. Upgrade to Pro to use it."
             if required == "pro" else
-            ("This model requires Plus or higher. Upgrade to Plus, Pro, or MAX to use it." if required == "plus" else "This model requires Go or higher. Upgrade to Go, Plus, Pro, or MAX to use it.")
+            ("This model requires Plus or higher. Upgrade to Plus or Pro to use it." if required == "plus" else "This model requires Go or higher. Upgrade to Go, Plus, or Pro to use it.")
         )
     return (
-        "🔒 استفاده از این مدل فقط با اشتراک MAX امکان‌پذیر است."
-        if required == "max" else
-        "🔒 استفاده از این مدل نیازمند اشتراک Pro یا MAX است."
+        "🔒 استفاده از این مدل نیازمند اشتراک Pro است."
         if required == "pro" else
-        ("🔒 استفاده از این مدل نیازمند اشتراک Plus است. با خرید پلن Plus، Pro یا MAX به آن دسترسی پیدا می‌کنی." if required == "plus" else "🔒 استفاده از این مدل نیازمند اشتراک Go یا بالاتر است.")
+        ("🔒 استفاده از این مدل نیازمند اشتراک Plus است. با خرید پلن Plus یا Pro به آن دسترسی پیدا می‌کنی." if required == "plus" else "🔒 استفاده از این مدل نیازمند اشتراک Go یا بالاتر است.")
     )
 
 async def show_subscription_required(query, model: str, kind="text", lang="fa"):
     required = subscription_model_required_plan(model, kind)
     msg = subscription_required_message(model, kind, lang)
-    button = ("ارتقای اشتراک به MAX" if required == "max" else "ارتقای اشتراک به Pro یا MAX" if required == "pro" else "ارتقای اشتراک به Plus" if required == "plus" else "خرید اشتراک Go") if lang != "en" else ("Upgrade to MAX" if required == "max" else "Upgrade to Pro or MAX" if required == "pro" else "Upgrade to Plus" if required == "plus" else "Upgrade to Go")
-    await query.edit_message_text(
-        msg,
-        reply_markup=InlineKeyboardMarkup([
-            [InlineKeyboardButton(button, callback_data="subscriptions")],
-            [InlineKeyboardButton(t(lang, "main_menu_btn"), callback_data="home")],
-        ]),
-    )
+    button = ("ارتقای اشتراک به Pro" if required == "pro" else "ارتقای اشتراک به Plus" if required == "plus" else "خرید اشتراک Go") if lang != "en" else ("Upgrade to Pro" if required == "pro" else "Upgrade to Plus" if required == "plus" else "Upgrade to Go")
+    await query.edit_message_text(msg, reply_markup=InlineKeyboardMarkup([
+        [InlineKeyboardButton(button, callback_data="subscriptions")],
+        [InlineKeyboardButton(t(lang, "main_menu_btn"), callback_data="home")],
+    ]))
 
 def _paid_text_unlock_status(user_id):
     plan = current_subscription_plan(user_id)
-    return plan in ("go", "plus", "pro", "max"), plan, "subscription_required"
+    return plan in ("go", "plus", "pro"), plan, "subscription_required"
 
 def _paid_image_unlock_status(user_id):
     plan = current_subscription_plan(user_id)
-    return plan in ("go", "plus", "pro", "max"), plan, "subscription_required"
+    return plan in ("go", "plus", "pro"), plan, "subscription_required"
+
+USAGE_CREDIT_MONTHLY_LIMITS = {
+    "free": 150_000,
+    "go": 750_000,
+    "plus": 2_500_000,
+    "pro": 8_000_000,
+}
+USAGE_CREDIT_WINDOW_FRACTIONS = {"6h": 0.10, "24h": 0.25, "30d": 1.00}
+
+# Single source of truth for per-plan app and Telegram limits.
+SUBSCRIPTION_FILE_DAILY_LIMITS = {"free": 0, "go": 5, "plus": 15, "pro": 35}
+SUBSCRIPTION_VOICE_DAILY_LIMITS = {"free": 0, "go": 10, "plus": 30, "pro": 50}
+SUBSCRIPTION_FILE_MAX_BYTES = {
+    "free": 2 * 1024 * 1024, "go": 5 * 1024 * 1024,
+    "plus": 10 * 1024 * 1024, "pro": 20 * 1024 * 1024,
+}
+SUBSCRIPTION_MEMORY_CHARACTER_LIMITS = {"free": 250, "go": 500, "plus": 750, "pro": 1000}
+SUBSCRIPTION_CONTEXT_TOKEN_LIMITS = {
+    "free": 16_384, "go": 65_536, "plus": 131_072, "pro": 262_144,
+}
+SUBSCRIPTION_HISTORY_MESSAGE_LIMITS = {"free": 6, "go": 10, "plus": 14, "pro": 18}
+
+# Conservative fallback weights are used only when a live, synchronized model
+# price is unavailable. Otherwise every request uses its own input/output mix
+# and the cheapest GO text model as the reference unit.
+USAGE_TEXT_FALLBACK_FACTORS = {
+    "openai/gpt-5-nano": 1.0,
+    "deepseek/deepseek-v4.1-flash-1214": 1.0,
+    "openai/gpt-6-luna": 1.6,
+    "anthropic/claude-haiku-5.5": 1.6,
+    "deepseek/deepseek-v4.1-flash-1017": 1.6,
+    "anthropic/claude-sonnet-5.6": 3.0,
+    "openai/gpt-6.3-astra": 3.0,
+    "anthropic/claude-fable-5.2": 3.0,
+}
+USAGE_IMAGE_FALLBACK_FACTORS = {
+    "google/gemini-3.1-flash-lite-image": 1.0,
+    "google/gemini-3.1-flash-lite-image:batch": 1.0,
+    "google/gemini-nano-banana-3": 1.18,
+    "openai/gpt-5.4-image-2": 3.0,
+}
+
+
+def _usage_image_cost_credits(model: str):
+    """Resolve a live image unit price, recent observed charge, or verified probe."""
+    aliases = globals().get("KAYA_PRICING_IMAGE_ALIASES", {})
+    model_id = str(model or "").strip().lower()
+    canonical = aliases.get(model_id, model_id)
+    try:
+        with db() as c:
+            sync = c.execute("SELECT status FROM kaya_price_sync WHERE id=1").fetchone()
+            if sync and sync[0] == "ok":
+                row = c.execute(
+                    "SELECT unit_price_toman,unit_price_credits FROM kaya_image_model_rates WHERE model=?",
+                    (canonical,),
+                ).fetchone()
+                if row:
+                    credits = float(row[1] or 0)
+                    if math.isfinite(credits) and credits > 0:
+                        return credits
+                    toman = float(row[0] or 0)
+                    fx = c.execute(
+                        "SELECT toman_per_credit FROM kaya_credit_fx WHERE id=1 AND status='ok'"
+                    ).fetchone()
+                    if math.isfinite(toman) and toman > 0 and fx and float(fx[0]) > 0:
+                        return toman / float(fx[0])
+            cutoff = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+            sample = c.execute(
+                "SELECT MAX(credits) FROM kaya_image_usage_samples WHERE model=? AND observed_at>=?",
+                (canonical, cutoff),
+            ).fetchone()
+            value = float(sample[0] or 0) if sample else 0.0
+            if math.isfinite(value) and value > 0:
+                return value
+    except Exception:
+        pass
+
+    verified_samples = globals().get("KAYA_VERIFIED_IMAGE_COST_SAMPLES", {})
+    verified = verified_samples.get(canonical) if isinstance(verified_samples, dict) else None
+    if isinstance(verified, dict):
+        try:
+            value = float(verified.get("credits") or 0)
+            if math.isfinite(value) and value > 0:
+                return value
+        except (TypeError, ValueError):
+            pass
+    return None
+
+
+def usage_model_credit_factor(
+    model: str, kind: str, usage=None, *,
+    actual_cost_credits=None, actual_cost_toman=None
+):
+    """Return a per-request relative cost factor, preferring authoritative actual cost."""
+    def positive(value):
+        try:
+            number = float(value)
+            return number if math.isfinite(number) and number > 0 else None
+        except (TypeError, ValueError):
+            return None
+
+    model_id = str(model or "").strip().lower()
+    request_kind = str(kind or "").strip().lower()
+    actual_credits = positive(actual_cost_credits)
+    actual_toman = positive(actual_cost_toman)
+
+    if request_kind in ("image", "image_generation"):
+        baseline_ids = sorted(KAYA_GO_IMAGE_IDS)
+        baseline = _usage_image_cost_credits(baseline_ids[0]) if baseline_ids else None
+        if baseline and actual_credits:
+            return max(1.0, min(100.0, actual_credits / baseline)), "actual_image_cost_credits"
+        if baseline and actual_toman:
+            try:
+                toman_per_credit = positive(kaya_credit_toman_rate())
+                if toman_per_credit:
+                    return max(1.0, min(100.0, actual_toman / (baseline * toman_per_credit))), "actual_image_cost_toman"
+            except Exception:
+                pass
+        catalog_cost = _usage_image_cost_credits(model_id)
+        if catalog_cost and baseline:
+            return max(1.0, min(100.0, catalog_cost / baseline)), "live_image_cost"
+        return USAGE_IMAGE_FALLBACK_FACTORS.get(
+            model_id, 3.0 if model_id in KAYA_PRO_ONLY_IMAGE_IDS else 1.0
+        ), "fallback_image_cost"
+
+    canonical = model_id
+    for expected, aliases in KAYA_MODEL_USAGE_ALIASES.items():
+        if model_id in aliases:
+            canonical = expected
+            break
+    if canonical in KAYA_ALLOWED_MODEL_IDS:
+        counts = usage_token_counts(usage)
+        if counts:
+            input_tokens, output_tokens = counts
+            actual_rates = kaya_model_rates(canonical)
+            baseline_costs_toman = []
+            for baseline_model in KAYA_GO_TEXT_IDS:
+                baseline_rates = kaya_model_rates(baseline_model)
+                if baseline_rates:
+                    cost = (
+                        input_tokens * baseline_rates[0]
+                        + output_tokens * baseline_rates[1]
+                    ) / 1_000_000.0
+                    if math.isfinite(cost) and cost > 0:
+                        baseline_costs_toman.append(cost)
+            if baseline_costs_toman:
+                baseline_cost_toman = min(baseline_costs_toman)
+                if actual_toman:
+                    return max(1.0, min(100.0, actual_toman / baseline_cost_toman)), "actual_text_cost_toman"
+                if actual_credits:
+                    try:
+                        toman_per_credit = positive(kaya_credit_toman_rate())
+                        if toman_per_credit:
+                            actual_cost_toman = actual_credits * toman_per_credit
+                            return max(1.0, min(100.0, actual_cost_toman / baseline_cost_toman)), "actual_text_cost_credits"
+                    except Exception:
+                        pass
+                if actual_rates:
+                    actual_cost_toman = (
+                        input_tokens * actual_rates[0]
+                        + output_tokens * actual_rates[1]
+                    ) / 1_000_000.0
+                    if math.isfinite(actual_cost_toman) and actual_cost_toman > 0:
+                        return max(1.0, min(100.0, actual_cost_toman / baseline_cost_toman)), "live_text_token_rates"
+        return USAGE_TEXT_FALLBACK_FACTORS.get(canonical, 3.0), "fallback_text_model"
+    return 1.0, "default"
+
+def usage_credit_snapshot(user_id: int):
+    """Return weighted rolling usage and start reset timers only after exhaustion."""
+    uid = int(user_id)
+    plan = current_subscription_plan(uid)
+    monthly_limit = int(USAGE_CREDIT_MONTHLY_LIMITS.get(plan, USAGE_CREDIT_MONTHLY_LIMITS["free"]))
+    specs = (
+        ("6h", "-6 hours", timedelta(hours=6)),
+        ("24h", "-24 hours", timedelta(hours=24)),
+        ("30d", "-30 days", timedelta(days=30)),
+    )
+    now = datetime.now(timezone.utc)
+    windows = {}
+    with db() as c:
+        for key, modifier, duration in specs:
+            rows = c.execute(
+                """SELECT ts,model,kind,total_tokens,detail FROM usage
+                   WHERE user_id=? AND status IN ('ok','pending')
+                     AND datetime(ts)>=datetime('now',?)
+                     AND datetime(ts)<=datetime('now')
+                   ORDER BY datetime(ts) ASC""",
+                (uid, modifier),
+            ).fetchall()
+            tokens = requests = text_requests = image_requests = weighted = 0
+            weighted_rows = []
+            for row in rows:
+                requests += 1
+                row_tokens = max(0, int(row["total_tokens"] or 0))
+                tokens += row_tokens
+                kind = str(row["kind"] or "").lower()
+                model = str(row["model"] or "").lower()
+                detail = str(row["detail"] or "").lower()
+                if kind in ("image", "image_generation"):
+                    image_requests += 1
+                elif kind == "text":
+                    text_requests += 1
+                meter_match = re.search(
+                    r"\[drn_usage:meter_version=2;model_factor=([0-9.]+);model_factor_source=[a-z0-9_]+\]\s*$",
+                    detail,
+                )
+                meter_v2 = bool(meter_match)
+                if meter_v2:
+                    try:
+                        factor = float(meter_match.group(1))
+                    except (TypeError, ValueError):
+                        factor = usage_model_credit_factor(model, kind, {})[0]
+                    factor = max(1.0, min(100.0, factor))
+                else:
+                    # Historical rows retain their original calculation until
+                    # they naturally expire from the rolling usage windows.
+                    factor = 1.0
+                    if any(tag in model for tag in ("sonnet", "astra", "gpt-6.3", "gpt-5.4")):
+                        factor = 3.0
+                    elif any(tag in model for tag in ("gpt-6", "haiku", "deepseek-v4")):
+                        factor = 1.6
+                base = row_tokens
+                if base <= 0 and kind in ("image", "image_generation"):
+                    base = 5000
+                elif base <= 0 and kind in ("image_analysis", "vision"):
+                    base = 2500
+                if not meter_v2:
+                    if "drn_usage:thinking=1" in detail:
+                        factor *= 1.5
+                    if "web_search=1" in detail:
+                        factor *= 1.2
+                    if "mode=vision" in detail:
+                        factor *= 1.4
+                row_weight = max(0, int(round(base * factor)))
+                weighted += row_weight
+                try:
+                    row_time = datetime.fromisoformat(str(row["ts"]).replace("Z", "+00:00"))
+                    if row_time.tzinfo is None:
+                        row_time = row_time.replace(tzinfo=timezone.utc)
+                except (TypeError, ValueError):
+                    row_time = now
+                weighted_rows.append((row_time, row_weight))
+
+            # Free has no 30-day ceiling; 6h and 24h windows remain active.
+            limit = 0 if plan == "free" and key == "30d" else max(
+                1, int(round(monthly_limit * USAGE_CREDIT_WINDOW_FRACTIONS[key]))
+            )
+            used = int(weighted)
+            reset_at = None
+            if limit > 0 and used >= limit:
+                remaining_after_expiry = used
+                for row_time, row_weight in weighted_rows:
+                    remaining_after_expiry -= row_weight
+                    if remaining_after_expiry < limit:
+                        reset_at = (row_time + duration).astimezone(timezone.utc).isoformat()
+                        break
+            windows[key] = {
+                "requests": requests, "tokens": tokens, "weighted_credits": used,
+                "limit_credits": limit, "remaining_credits": max(0, limit - used) if limit else 0,
+                "percent": min(100, int(round(used / limit * 100))) if limit else 0,
+                "text_requests": text_requests, "image_requests": image_requests,
+                "exhausted": bool(limit > 0 and used >= limit),
+                "reset_at": reset_at,
+            }
+    return {"plan": plan, "windows": windows, "generated_at": now.isoformat()}
+
 
 def subscription_usage(user_id: int):
     if current_subscription_plan(user_id) == "free":
         return free_usage_count(user_id, "text"), free_usage_count(user_id, "image")
-    with db() as c:
-        row = c.execute("SELECT text_count,image_count FROM subscription_daily_usage WHERE user_id=? AND day=?", (int(user_id), tehran_day())).fetchone()
-    return (int(row[0]), int(row[1])) if row else (0, 0)
+    snapshot = usage_credit_snapshot(user_id)
+    return int(snapshot["windows"]["24h"]["weighted_credits"]), int(snapshot["windows"]["24h"]["image_requests"])
+
 
 def reserve_subscription_quota(user_id: int, kind: str) -> tuple[bool, int, int]:
-    """Atomically reserve one daily quota: text+image analysis share; image generation is separate."""
+    """Check rolling weighted credits; successful usage is charged from the shared usage ledger."""
     plan = current_subscription_plan(int(user_id))
-    if plan == "free" or int(user_id) == ADMIN_ID:
+    if int(user_id) == ADMIN_ID:
         return True, 10**9, 10**9
     if kind not in ("text", "image", "image_analysis"):
         raise ValueError("Invalid subscription quota kind")
-    shared_limit, generation_limit = subscription_limits(plan)
-    limit = generation_limit if kind == "image" else shared_limit
-    col = "image_count" if kind == "image" else "text_count"
-    day = tehran_day()
-    with db() as c:
-        c.execute("BEGIN IMMEDIATE")
-        c.execute(
-            "INSERT OR IGNORE INTO subscription_daily_usage(user_id,day,text_count,image_count) VALUES(?,?,0,0)",
-            (int(user_id), day),
-        )
-        row = c.execute(
-            f"SELECT {col} FROM subscription_daily_usage WHERE user_id=? AND day=?",
-            (int(user_id), day),
-        ).fetchone()
-        used = int(row[0]) if row else 0
-        if used >= limit:
-            return False, limit, max(0, limit - used)
-        c.execute(
-            f"UPDATE subscription_daily_usage SET {col}={col}+1 WHERE user_id=? AND day=? AND {col}<?",
-            (int(user_id), day, limit),
-        )
-        if c.execute("SELECT changes()").fetchone()[0] != 1:
+    selection = APP_REQUEST_SELECTION.get() or {}
+    model = str(selection.get("model") or "").lower()
+    factor = 1.0
+    if any(tag in model for tag in ("sonnet", "astra", "gpt-6.3", "gpt-5.4")):
+        factor = 3.0
+    elif any(tag in model for tag in ("gpt-6", "haiku", "deepseek-v4")):
+        factor = 1.6
+    base_estimate = {"text": 4000, "image_analysis": 3000, "image": 6000}[kind]
+    estimate = max(1, int(round(base_estimate * factor)))
+    snapshot = usage_credit_snapshot(int(user_id))
+    # Do not reject a request merely because its estimate would overshoot a
+    # window. The actual successful usage is recorded, and the next request is
+    # blocked only after the measured rolling balance reaches its limit.
+    active_windows = ("6h", "24h") if plan == "free" else ("6h", "24h", "30d")
+    for key in active_windows:
+        window = snapshot["windows"][key]
+        limit = int(window["limit_credits"])
+        used = int(window["weighted_credits"])
+        if limit > 0 and used >= limit:
             return False, limit, 0
-    return True, limit, max(0, limit - used - 1)
-
-def release_subscription_quota(user_id: int, kind: str, reservation_day=None):
-    if current_subscription_plan(user_id) == "free" or int(user_id) == ADMIN_ID:
-        return
-    if kind not in ("text", "image", "image_analysis"):
-        return
-    col = "image_count" if kind == "image" else "text_count"
-    day = str(reservation_day or tehran_day())
-    with db() as c:
-        c.execute(
-            f"UPDATE subscription_daily_usage SET {col}=MAX(0,{col}-1) WHERE user_id=? AND day=?",
-            (int(user_id), day),
-        )
+    tightest = min(
+        (snapshot["windows"][key] for key in active_windows),
+        key=lambda item: int(item["remaining_credits"]),
+    )
+    return True, int(tightest["limit_credits"]), int(tightest["remaining_credits"])
 
 
-def subscription_set_plan(user_id: int, plan: str, days=30, preserve_expiry=False, conn=None):
-    if plan not in ("go", "plus", "pro", "max"):
+def release_subscription_quota(user_id: int, kind: str):
+    # No counter is pre-consumed. Failed/cancelled requests are absent from status='ok'
+    # usage and therefore do not spend rolling credits.
+    return None
+
+
+def subscription_set_plan(user_id: int, plan: str, days=30, preserve_expiry=False):
+    if plan not in ("go", "plus", "pro"):
         raise ValueError("Invalid subscription plan")
+
     now = datetime.now(timezone.utc)
     now_value = now.isoformat()
-    if conn is None:
-        with db() as owned:
-            return subscription_set_plan(user_id, plan, days, preserve_expiry, conn=owned)
-    c = conn
-    row = c.execute(
-        "SELECT plan, starts_at, expires_at FROM subscriptions WHERE user_id=?",
-        (int(user_id),)
-    ).fetchone()
-    if row:
-        try:
-            old_exp = datetime.fromisoformat(str(row["expires_at"]).replace("Z", "+00:00"))
-            if old_exp.tzinfo is None:
-                old_exp = old_exp.replace(tzinfo=timezone.utc)
-            active = old_exp > now
-        except Exception:
+
+    with db() as c:
+        row = c.execute(
+            "SELECT plan, starts_at, expires_at FROM subscriptions WHERE user_id=?",
+            (int(user_id),)
+        ).fetchone()
+
+        if row:
+            try:
+                old_exp = datetime.fromisoformat(
+                    str(row["expires_at"]).replace("Z", "+00:00")
+                )
+                if old_exp.tzinfo is None:
+                    old_exp = old_exp.replace(tzinfo=timezone.utc)
+                active = old_exp > now
+            except Exception:
+                active = False
+        else:
             active = False
-    else:
-        active = False
-    if preserve_expiry and row and active:
-        c.execute("UPDATE subscriptions SET plan=?, updated_at=? WHERE user_id=?",
-                  (plan, now_value, int(user_id)))
-        return
-    start = now
-    original_start = now_value
-    if row and active and str(row["plan"]) == plan:
-        start = old_exp
-        original_start = row["starts_at"] or now_value
-    expiry = start + timedelta(days=int(days))
-    c.execute(
-        "INSERT INTO subscriptions "
-        "(user_id,plan,starts_at,expires_at,nsfw_enabled,"
-        "nsfw_text_locked,nsfw_image_locked,web_search_enabled,updated_at) "
-        "VALUES(?,?,?,?,1,1,1,0,?) "
-        "ON CONFLICT(user_id) DO UPDATE SET "
-        "plan=excluded.plan, starts_at=excluded.starts_at, "
-        "expires_at=excluded.expires_at, nsfw_enabled=1, "
-        "nsfw_text_locked=1, nsfw_image_locked=1, "
-        "web_search_enabled=0, updated_at=excluded.updated_at",
-        (int(user_id), plan, original_start, expiry.isoformat(), now_value)
-    )
+
+        # Administrator changes an active subscription's tier without
+        # changing either date or any wallet/subscription grant balance.
+        if preserve_expiry and row and active:
+            c.execute(
+                "UPDATE subscriptions SET plan=?, updated_at=? WHERE user_id=?",
+                (plan, now_value, int(user_id))
+            )
+            return
+
+        # Normal user purchase/renewal behavior.
+        start = now
+        original_start = now_value
+
+        if row and active and str(row["plan"]) == plan:
+            start = old_exp
+            original_start = row["starts_at"] or now_value
+
+        expiry = start + timedelta(days=int(days))
+
+        c.execute(
+            "INSERT INTO subscriptions "
+            "(user_id,plan,starts_at,expires_at,nsfw_enabled,"
+            "nsfw_text_locked,nsfw_image_locked,web_search_enabled,updated_at) "
+            "VALUES(?,?,?,?,1,1,1,0,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET "
+            "plan=excluded.plan, starts_at=excluded.starts_at, "
+            "expires_at=excluded.expires_at, nsfw_enabled=1, "
+            "nsfw_text_locked=1, nsfw_image_locked=1, "
+            "web_search_enabled=0, updated_at=excluded.updated_at",
+            (
+                int(user_id), plan, original_start,
+                expiry.isoformat(), now_value
+            )
+        )
+
 
 
 def subscription_grant_tenths(plan: str) -> int:
-    """Convert the fixed subscription price into wallet tenths; MAX gets 25% extra."""
+    """Legacy compatibility: subscriptions no longer grant spendable wallet credit."""
     if plan not in SUBSCRIPTION_PRICES_TOMAN:
         raise ValueError("Invalid subscription plan")
-    multiplier = Decimal("1.25") if plan == "max" else Decimal("1")
-    return toman_to_wallet_tenths(Decimal(SUBSCRIPTION_PRICES_TOMAN[plan]) * multiplier)
+    return 0
 
 
-def credit_subscription_purchase(user_id: int, plan: str, payment_id: int, created_at=None, wallet_tenths=None, conn=None) -> int:
-    """Idempotently grant wallet credit and activate subscription in the same transaction."""
-    tenths = int(wallet_tenths or 0)
-    if tenths <= 0:
-        tenths = subscription_grant_tenths(plan)
+def credit_subscription_purchase(user_id: int, plan: str, payment_id: int, created_at=None, wallet_tenths=None) -> int:
+    """Idempotently activate a paid tier without granting spendable wallet credit."""
+    if plan not in SUBSCRIPTION_PRICES_TOMAN:
+        raise ValueError("Invalid subscription plan")
     now = created_at or datetime.now(timezone.utc).isoformat()
-    if conn is None:
-        with db() as owned:
-            return credit_subscription_purchase(user_id, plan, payment_id, now, tenths, conn=owned)
-    cur = conn.execute("INSERT OR IGNORE INTO subscription_grants(payment_id,user_id,plan,wallet_tenths,created_at) VALUES(?,?,?,?,?)",
-                       (int(payment_id), int(user_id), plan, int(tenths), now))
-    if cur.rowcount == 1:
-        conn.execute("INSERT OR IGNORE INTO wallets(user_id) VALUES(?)", (int(user_id),))
-        conn.execute("UPDATE wallets SET balance_tenths=balance_tenths+?,purchased_tenths=purchased_tenths+? WHERE user_id=?",
-                     (int(tenths), int(tenths), int(user_id)))
-        conn.execute("INSERT INTO wallet_transactions(user_id,delta_tenths,kind,description,created_at) VALUES(?,?,?,?,?)",
-                     (int(user_id), int(tenths), "subscription", f"اعتبار اشتراک {plan.upper()} · فاکتور #{int(payment_id)}", now))
-    subscription_set_plan(int(user_id), plan, SUBSCRIPTION_DAYS, conn=conn)
-    return int(tenths)
+    with db() as c:
+        c.execute(
+            "INSERT OR IGNORE INTO subscription_grants(payment_id,user_id,plan,wallet_tenths,created_at) VALUES(?,?,?,?,?)",
+            (int(payment_id), int(user_id), plan, 0, now),
+        )
+    subscription_set_plan(int(user_id), plan, SUBSCRIPTION_DAYS)
+    return 0
 
 
 def subscription_web_search_enabled(user_id: int) -> bool:
-    if current_subscription_plan(user_id) not in ("plus", "pro", "max"):
+    if current_subscription_plan(user_id) not in ("go", "plus", "pro"):
         return False
     with db() as c:
         row = c.execute("SELECT web_search_enabled FROM subscriptions WHERE user_id=?", (int(user_id),)).fetchone()
     return bool(row[0]) if row else False
 
 def subscription_text(user_id, lang="fa"):
-    """Compact subscription overview; detailed plan cards are opened separately."""
+    """Subscription overview; customer consumption is based on rolling weighted credits."""
     plan = current_subscription_plan(user_id)
     with db() as c:
         row = c.execute("SELECT expires_at FROM subscriptions WHERE user_id=?", (int(user_id),)).fetchone()
-    wallet = wallet_balance(int(user_id))
-    balance = int(wallet["balance_tenths"] or 0) / 10.0
-    expiry = row["expires_at"][:10] if row else "—"
+    expiry = row["expires_at"][:10] if row and plan != "free" else "—"
+    go_price = f"{SUBSCRIPTION_PRICES_TOMAN['go']:,}"
+    plus_price = f"{SUBSCRIPTION_PRICES_TOMAN['plus']:,}"
+    pro_price = f"{SUBSCRIPTION_PRICES_TOMAN['pro']:,}"
     if lang == "en":
         return ("<b>💎 Drn AI · Plans & Pricing</b>\n"
-                "Choose a plan to see its models, daily limits and features.\n\n"
-                f"Your plan: <b>{plan.upper() if plan != 'free' else 'FREE'}</b> · Expires: <b>{expiry}</b>\n"
-                f"Drn wallet: <b>{balance:,.1f}</b>\n\n"
+                "Choose a plan to see its models, rolling usage credits and features.\n\n"
+                f"Your plan: <b>{plan.upper() if plan != 'free' else 'FREE'}</b> · Expires: <b>{expiry}</b>\n\n"
                 "<b>30-day plans</b>\n"
                 "🆓 FREE · No charge\n"
-                "⚡ GO · 99,000 Toman\n"
-                "💎 PLUS · 299,000 Toman\n"
-                "🔥 PRO · 599,000 Toman\n"
-                "👑 MAX · 999,000 Toman\n\n"
-                "Select a plan below for the full comparison. Paid model usage is deducted from your Drn wallet.")
+                f"⚡ GO · {go_price} Toman\n"
+                f"💎 PLUS · {plus_price} Toman\n"
+                f"🔥 PRO · {pro_price} Toman\n\n"
+                "Usage is measured in weighted credits across rolling 6h, 24h and 30d windows.")
     return ("<b>💎 اشتراک‌ها و تعرفه‌های Drn AI</b>\n"
-            "برای مشاهده مدل‌ها، سهمیه‌ها و امکانات هر پلن، آن را انتخاب کن.\n\n"
-            f"پلن فعلی: <b>{plan.upper() if plan != 'free' else 'رایگان'}</b> · اعتبار تا: <b>{expiry}</b>\n"
-            f"موجودی کیف پول Drn: <b>{balance:,.1f} توکن</b>\n\n"
+            "برای مشاهده مدل‌ها، اعتبار مصرف شناور و امکانات هر پلن، آن را انتخاب کن.\n\n"
+            f"پلن فعلی: <b>{plan.upper() if plan != 'free' else 'رایگان'}</b> · اعتبار تا: <b>{expiry}</b>\n\n"
             "<b>اشتراک‌های ۳۰ روزه</b>\n"
             "🆓 FREE · رایگان\n"
-            "⚡ GO · ۹۹٬۰۰۰ تومان\n"
-            "💎 PLUS · ۲۹۹٬۰۰۰ تومان\n"
-            "🔥 PRO · ۵۹۹٬۰۰۰ تومان\n"
-            "👑 MAX · ۹۹۹٬۰۰۰ تومان\n\n"
-            "برای دیدن جزئیات و مقایسه، پلن موردنظرت را انتخاب کن. هزینه استفاده از مدل‌های پولی از کیف پول Drn کسر می‌شود.")
+            f"⚡ GO · {go_price} تومان\n"
+            f"💎 PLUS · {plus_price} تومان\n"
+            f"🔥 PRO · {pro_price} تومان\n\n"
+            "مصرف بر اساس اعتبار وزنی در بازه‌های شناور ۶ساعته، ۲۴ساعته و ۳۰روزه محاسبه می‌شود.")
 
 
 def subscription_plan_detail_text(plan: str, lang="fa"):
-    """Return six comparison points for each subscription tier."""
-    plan = str(plan or "").lower()
-    if plan not in ("free", "go", "plus", "pro", "max"):
-        plan = "free"
-    names = {
-        "free": "FREE | Free", "go": "GO | Starter",
-        "plus": "PLUS | Advanced AI", "pro": "PRO | Professional AI",
-        "max": "MAX | Ultimate Drn AI",
+    """Canonical customer-facing plan comparison, shared by Telegram and the app."""
+    plan = normalize_subscription_plan(plan)
+    monthly = USAGE_CREDIT_MONTHLY_LIMITS[plan]
+    limits = {
+        "6h": int(round(monthly * USAGE_CREDIT_WINDOW_FRACTIONS["6h"])),
+        "24h": int(round(monthly * USAGE_CREDIT_WINDOW_FRACTIONS["24h"])),
+        "30d": 0 if plan == "free" else monthly,
     }
-    benefits = {
-        "free": ["Basic Free Models", "Low Memory", "Low Speed And Quality",
-                 "Limited Text And Image Creation", "No Upload And Voice",
-                 "No Access To Advanced Features"],
-        "go": ["Basic Text Premium Models", "Higher Memory Compared To Free Plan",
-               "Higher Speed And Quality Compared To Free Plan",
-               "More Text And Image Creation Compared To Free Plan",
-               "Upload And Voice Limited", "No Access To Basic Or Advanced Features"],
-        "plus": ["Access To More Premium Models", "Higher Memory Compared To GO Plan",
-                 "Higher Speed And Quality Compared To GO Plan",
-                 "More Text And Image Creation Compared To GO Plan",
-                 "Higher Upload And Voice Limits Compared To GO Plan",
-                 "Access To Basic Features"],
-        "pro": ["Access To More Premium Models", "Higher Memory Compared To PLUS Plan",
-                "Higher Speed And Quality Compared To PLUS Plan",
-                "More Text And Image Creation Compared To PLUS Plan",
-                "Higher Upload And Voice Limits Compared To PLUS Plan",
-                "Access To Advanced Features"],
-        "max": ["Access To More Premium Models", "Higher Memory Compared To PRO Plan",
-                "Higher Speed And Quality Compared To PRO Plan",
-                "More Text And Image Creation Compared To PRO Plan",
-                "Higher Upload And Voice Limits Compared To PRO Plan",
-                "Access To Advanced Features"],
+    text_models_fa = {
+        "free": "مدل‌های رایگان کاتالوگ",
+        "go": "GPT-5 Nano و DeepSeek V4.1 Flash 1214",
+        "plus": "تمام مدل‌های GO به‌علاوه GPT-6 Luna، Claude Haiku 5.5 و DeepSeek V4.1 Flash 1017",
+        "pro": "تمام مدل‌های PLUS به‌علاوه Claude Sonnet 5.6، GPT-6.3 Astra و Claude Fable 5.2",
     }
+    text_models_en = {
+        "free": "Free provider model catalog",
+        "go": "GPT-5 Nano and DeepSeek V4.1 Flash 1214",
+        "plus": "All GO models plus GPT-6 Luna, Claude Haiku 5.5 and DeepSeek V4.1 Flash 1017",
+        "pro": "All PLUS models plus Claude Sonnet 5.6, GPT-6.3 Astra and Claude Fable 5.2",
+    }
+    image_models_fa = {
+        "free": "مدل‌های رایگان تصویر",
+        "go": "Gemini 3.1 Flash Lite Image؛ تنها مدل پولی تصویر این پلن",
+        "plus": "مدل GO به‌علاوه Nano Banana 3",
+        "pro": "مدل‌های PLUS به‌علاوه GPT-5.4 Image 2",
+    }
+    image_models_en = {
+        "free": "Free image models",
+        "go": "Gemini 3.1 Flash Lite Image; the only paid image model in this tier",
+        "plus": "GO image model plus Nano Banana 3",
+        "pro": "PLUS image models plus GPT-5.4 Image 2",
+    }
+    file_daily = SUBSCRIPTION_FILE_DAILY_LIMITS[plan]
+    file_mb = SUBSCRIPTION_FILE_MAX_BYTES[plan] // (1024 * 1024)
+    voice_daily = SUBSCRIPTION_VOICE_DAILY_LIMITS[plan]
+    memory_chars = SUBSCRIPTION_MEMORY_CHARACTER_LIMITS[plan]
+    context_tokens = SUBSCRIPTION_CONTEXT_TOKEN_LIMITS[plan]
+    history_messages = SUBSCRIPTION_HISTORY_MESSAGE_LIMITS[plan]
+    web_search = plan in ("go", "plus", "pro")
+    thinking = plan in ("go", "plus", "pro")
+    nsfw = plan in ("plus", "pro")
     if lang == "en":
         price = "Free" if plan == "free" else f"{SUBSCRIPTION_PRICES_TOMAN[plan]:,} Toman"
         duration = "no expiry" if plan == "free" else "30 days"
-        intro = f"<b>{names[plan]}</b>\n<b>{price} · {duration}</b>"
-        bonus = "\n<b>+25% bonus tokens</b>" if plan == "max" else ""
+        window_30d = "no cap" if plan == "free" else f"{limits['30d']:,}"
+        lines = [
+            f"<b>{plan.upper()} · {price} · {duration}</b>",
+            f"Text models: {text_models_en[plan]}",
+            f"Image models: {image_models_en[plan]}",
+            f"Web Search: {'included (GO+; server availability applies)' if web_search else 'not included'}",
+            f"Thinking Mode: {'included (GO+; selected text model must be available)' if thinking else 'not included'}",
+            f"NSFW text/image lock settings: {'included (PLUS+)' if nsfw else 'not included'}",
+            f"File analysis in the app: {file_daily}/day" + (f", up to {file_mb} MB per file" if file_daily else ""),
+            f"Voice processing in the app: {voice_daily}/day",
+            f"Saved memory: {memory_chars:,} characters",
+            f"Conversation context: {context_tokens:,} tokens; up to {history_messages} retained messages",
+            f"Rolling usage credits (6h / 24h / 30d): {limits['6h']:,} / {limits['24h']:,} / {window_30d}",
+            "Chat, image generation and image analysis share weighted credits; file and voice have separate daily limits.",
+        ]
     else:
-        fa_names = {"free": "FREE | رایگان", "go": "GO | شروع حرفه‌ای",
-                    "plus": "PLUS | هوش مصنوعی پیشرفته", "pro": "PRO | هوش مصنوعی حرفه‌ای",
-                    "max": "MAX | نهایت قدرت Drn AI"}
         price = "رایگان" if plan == "free" else f"{SUBSCRIPTION_PRICES_TOMAN[plan]:,} تومان"
-        duration = "بدون محدودیت زمانی" if plan == "free" else "۳۰ روز"
-        intro = f"<b>{fa_names[plan]}</b>\n<b>{price} · {duration}</b>"
-        bonus = "\n<b>۲۵٪ توکن هدیه بیشتر</b>" if plan == "max" else ""
-    return intro + "\n\n" + "\n".join(f"• {item}" for item in benefits[plan]) + bonus
+        duration = "بدون انقضا" if plan == "free" else "۳۰ روز"
+        window_30d = "بدون سقف" if plan == "free" else f"{limits['30d']:,}"
+        lines = [
+            f"<b>{plan.upper()} · {price} · {duration}</b>",
+            f"مدل‌های متنی: {text_models_fa[plan]}",
+            f"مدل‌های تصویر: {image_models_fa[plan]}",
+            f"Web Search: {'فعال برای GO به بالا (با رعایت دسترسی مدل و فعال بودن سرویس سرور)' if web_search else 'در این پلن فعال نیست'}",
+            f"Thinking: {'فعال برای GO به بالا و مدل‌های مجاز پلن' if thinking else 'در این پلن فعال نیست'}",
+            f"تنظیمات قفل NSFW متن و تصویر: {'فعال از PLUS به بالا' if nsfw else 'در این پلن فعال نیست؛ از PLUS به بالا'}",
+            f"تحلیل فایل در اپ: {file_daily} بار در روز" + (f" · حداکثر {file_mb} مگابایت برای هر فایل" if file_daily else ""),
+            f"پردازش صوت در اپ: {voice_daily} بار در روز",
+            f"حافظه ذخیره‌شده: {memory_chars:,} کاراکتر",
+            f"زمینه گفتگو: {context_tokens:,} توکن · نگهداری حداکثر {history_messages} پیام",
+            f"اعتبار شناور (۶ ساعت / ۲۴ ساعت / ۳۰ روز): {limits['6h']:,} / {limits['24h']:,} / {window_30d}",
+            "چت، تولید تصویر و تحلیل تصویر از اعتبار وزنی مشترک استفاده می‌کنند؛ فایل و صوت سهمیه روزانه جدا دارند.",
+        ]
+    return "\n".join(f"• {line}" for line in lines)
+
 
 def subscription_plan_detail_keyboard(plan: str, lang="fa"):
     rows = []
@@ -3407,9 +3960,8 @@ def subscription_keyboard(user_id, lang="fa"):
         "go": "⚡ جزئیات GO" if lang != "en" else "⚡ GO details",
         "plus": "💎 جزئیات PLUS" if lang != "en" else "💎 PLUS details",
         "pro": "🔥 جزئیات PRO" if lang != "en" else "🔥 PRO details",
-        "max": "👑 جزئیات MAX" if lang != "en" else "👑 MAX details",
     }
-    for key in ("free", "go", "plus", "pro", "max"):
+    for key in ("free", "go", "plus", "pro"):
         rows.append([InlineKeyboardButton(labels[key], callback_data=f"subscription:details:{key}")])
     rows.append([InlineKeyboardButton("🏠 منوی اصلی" if lang != "en" else "🏠 Main menu", callback_data="home")])
     return InlineKeyboardMarkup(rows)
@@ -3423,7 +3975,7 @@ async def subscription_live_price(plan: str):
     by observed request counts across the plan's unchanged model set. No failed
     request, generic token-to-image conversion, or estimated rate is accepted.
     """
-    if plan not in ("go", "plus", "pro", "max") or not KAYA_API_KEY:
+    if plan not in ("go", "plus", "pro") or not KAYA_API_KEY:
         return None
 
     # Refresh the public catalog/FX snapshot before using any catalog fallback.
@@ -3465,15 +4017,14 @@ async def subscription_live_price(plan: str):
         raise RuntimeError("خواندن تاریخچه مصرف KayaAI ناموفق بود؛ قیمت‌گذاری متوقف شد.") from exc
 
     plus_text_keys = ["openai/gpt-6-luna", "deepseek/deepseek-v4.1-flash-1017"]
-    pro_text_keys = plus_text_keys + ["openai/gpt-6.3-astra", "anthropic/claude-sonnet-5.6"]
-    max_text_keys = pro_text_keys
+    pro_text_keys = plus_text_keys + ["openai/gpt-6.3-astra", "anthropic/claude-sonnet-5.6", "anthropic/claude-fable-5.2"]
+    
     plus_image_keys = ["google/gemini-3.1-flash-lite-image:batch"]
-    pro_image_keys = plus_image_keys + ["google/gemini-nano-banana-3"]
-    # MAX includes GPT-5.4 Image 2; its measured cost must be present before
-    # MAX subscription pricing can be finalized. Missing evidence fails closed.
-    max_image_keys = pro_image_keys + ["openai/gpt-5.4-image-2"]
-    text_keys = plus_text_keys if plan == "plus" else (pro_text_keys if plan == "pro" else max_text_keys)
-    image_keys = plus_image_keys if plan in ("plus", "pro") else max_image_keys
+    pro_image_keys = plus_image_keys + ["google/gemini-nano-banana-3", "openai/gpt-5.4-image-2"]
+    # GPT-5.4 Image 2 is included in Pro; its measured cost is required for Pro pricing.
+    
+    text_keys = plus_text_keys if plan == "plus" else pro_text_keys
+    image_keys = plus_image_keys if plan == "plus" else pro_image_keys
 
     aliases = {
         key: {str(value).strip().lower() for value in values}
@@ -3544,7 +4095,7 @@ async def subscription_live_price(plan: str):
         Each eligible model must still have recent, successful, exact-model evidence.
         Costs are averaged within a model, then weighted by the number of observed
         requests for that model. This changes pricing only; it does not change model
-        access, daily quotas, output caps, or the 30-day billing period.
+        access, rolling usage credits, output caps, or the 30-day billing period.
         """
         model_cost_sum = 0.0
         model_request_count = 0
@@ -3654,8 +4205,9 @@ async def subscription_live_price(plan: str):
     if text_cost is None or image_cost is None:
         raise RuntimeError("هزینه واقعی همه مدل‌های پلن قابل تأیید نیست.")
 
-    daily_shared, daily_image_generation = subscription_limits(plan)
-    total_credits = (text_cost * daily_shared + image_cost * daily_image_generation) * 30
+    daily_text, daily_image_analysis, daily_image_generation = subscription_limits(plan)
+    total_credits = (text_cost * (daily_text + daily_image_analysis) +
+                     image_cost * daily_image_generation) * 30
     provider_cost_toman = total_credits * fx
     margin = 0.25
     # Subscription pricing always targets a fixed 25% true gross margin; the legacy
@@ -3737,27 +4289,24 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     is_subscription_purchase = action.startswith("subscription:buy:")
     if (action not in ("text:category:paid", "provider:kaya", "image:tier:paid", "image:tier:paid:list")
             and not is_subscription_purchase
-            and not action.startswith(("paid_ws:", "nsfw:", "wallet:buy:", "paid_thinking:", "paid_research:"))
+            and not action.startswith(("paid_ws:", "nsfw:", "wallet:buy:", "paid_thinking:"))
             and action != "subscription:websearch:toggle"):
         await q.answer()
     if (user_id == ADMIN_ID and action.startswith(("admin:", "payment:approve:", "payment:reject:"))
             and not admin_session_active(user_id)):
         await ask_admin_password(update, context)
         return
-    if action in ("paid_thinking:toggle", "paid_research:toggle"):
-        feature = "thinking" if action.startswith("paid_thinking:") else "research"
+    if action == "paid_thinking:toggle":
         plan = current_subscription_plan(user_id)
-        if plan not in ("pro", "max"):
-            await q.answer("این قابلیت فقط برای اشتراک Pro و MAX فعال است." if lang != "en" else "This feature is available on Pro and MAX only.", show_alert=True)
+        if plan not in ("go", "plus", "pro"):
+            await q.answer("حالت تفکر به اشتراک GO یا بالاتر نیاز دارد." if lang != "en" else "Thinking requires Go or higher.", show_alert=True)
             return
-        if feature == "research" and not (subscription_web_search_enabled(user_id) and PAID_WEB_SEARCH_ENABLED):
-            await q.answer("برای دیپ ریسرچ ابتدا وب‌سرچ را روشن کن." if lang != "en" else "Enable Web Search before using Deep Research.", show_alert=True)
+        model = selected_model(user_id, "kaya")
+        if model in KAYA_ALLOWED_MODEL_IDS and not subscription_model_allowed(user_id, model, "text"):
+            await q.answer("مدل انتخاب‌شده در پلن فعلی مجاز نیست." if lang != "en" else "The selected model is not available on your plan.", show_alert=True)
             return
-        enabled = _drn_set_paid_feature_state(user_id, feature, not _drn_paid_feature_state_from_user(user_id, feature))
-        if feature == "thinking":
-            toast = ("حالت تفکر روشن شد." if enabled else "حالت تفکر خاموش شد.") if lang != "en" else ("Thinking enabled." if enabled else "Thinking disabled.")
-        else:
-            toast = ("دیپ ریسرچ روشن شد." if enabled else "دیپ ریسرچ خاموش شد.") if lang != "en" else ("Deep Research enabled." if enabled else "Deep Research disabled.")
+        enabled = _drn_set_paid_feature_state(user_id, "thinking", not _drn_paid_feature_state_from_user(user_id, "thinking"))
+        toast = ("حالت تفکر روشن شد." if enabled else "حالت تفکر خاموش شد.") if lang != "en" else ("Thinking enabled." if enabled else "Thinking disabled.")
         await q.answer(toast)
         ws_mode = context.user_data.get("paid_web_search_mode", "auto")
         await q.edit_message_reply_markup(reply_markup=kaya_fixed_model_keyboard(user_id, ws_mode, lang=lang, page=0))
@@ -3777,48 +4326,6 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         context.user_data["awaiting_admin_password"] = True
         await q.message.reply_text(t(lang, "admin_pw_prompt"))
-    elif action == "admin:lang:toggle":
-        chosen_lang = "en" if lang != "en" else "fa"
-        set_user_lang(user_id, chosen_lang, context)
-        await q.answer("English selected" if chosen_lang == "en" else "زبان فارسی انتخاب شد")
-        await q.edit_message_text(_admin_stats_text(lang=chosen_lang), parse_mode="HTML",
-                                  reply_markup=admin_panel_keyboard(lang=chosen_lang))
-    elif action.startswith("admin:section:"):
-        section = action.rsplit(":", 1)[1]
-        try:
-            title, keyboard = _admin_section_view(section, lang)
-        except ValueError:
-            await q.answer("Unknown section" if lang == "en" else "بخش نامعتبر است", show_alert=True)
-            return
-        await q.edit_message_text(title, parse_mode="HTML", reply_markup=keyboard)
-    elif action.startswith("admin:users:page:"):
-        page=int(action.rsplit(":",1)[1]); title,kb=_admin_users_page(page,lang); await q.edit_message_text(title,parse_mode="HTML",reply_markup=kb)
-    elif action == "admin:users:search":
-        context.user_data["admin_user_search_pending"]=True
-        await q.message.reply_text("شناسه عددی، نام یا نام کاربری کاربر را ارسال کن." if lang!="en" else "Send a numeric ID, name or username to search.")
-    elif action.startswith("admin:user:"):
-        uid=int(action.split(":",2)[2]); title,kb=_admin_user_detail(uid,lang)
-        if title is None: await q.answer("کاربر پیدا نشد." if lang!="en" else "User not found.",show_alert=True)
-        else: await q.edit_message_text(title,parse_mode="HTML",reply_markup=kb)
-    elif action == "admin:finance":
-        await q.edit_message_text(_admin_finance_report(lang),parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ پنل مدیریت" if lang!="en" else "↩️ Admin panel",callback_data="admin:refresh")]]))
-    elif action.startswith("admin:payments:page:"):
-        title,kb=_admin_payments_page(int(action.rsplit(":",1)[1]),lang); await q.edit_message_text(title,parse_mode="HTML",reply_markup=kb)
-    elif action == "admin:models":
-        await q.edit_message_text(_admin_models_report(lang),parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("💱 همگام‌سازی قیمت" if lang!="en" else "💱 Sync prices",callback_data="admin:syncprices")],[InlineKeyboardButton("↩️ پنل مدیریت" if lang!="en" else "↩️ Admin panel",callback_data="admin:refresh")]]))
-    elif action == "admin:security":
-        await q.edit_message_text(_admin_security_report(lang),parse_mode="HTML",reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("↩️ پنل مدیریت" if lang!="en" else "↩️ Admin panel",callback_data="admin:refresh")]]))
-    elif action.startswith("admin:sessions:revoke:"):
-        uid=int(action.rsplit(":",1)[1])
-        with db() as c: count=c.execute("DELETE FROM app_sessions WHERE user_id=?",(uid,)).rowcount
-        _admin_audit(user_id,"revoke_app_sessions",uid,f"revoked={count}")
-        title,kb=_admin_user_detail(uid,lang)
-        await q.edit_message_text((title or "User not found")+f"\n\nRevoked sessions: {count}",parse_mode="HTML",reply_markup=kb)
-    elif action.startswith("admin:wallet:adjust:"):
-        uid=int(action.rsplit(":",1)[1]); context.user_data["admin_wallet_adjust_user"]=uid
-        await q.message.reply_text(("Send: +amount reason or -amount reason (Drn tokens; e.g. +5 goodwill)." if lang=="en" else "مقدار و دلیل را بفرست؛ مثال: +5 هدیه یا -2 اصلاح اشتباه. مقدار برحسب توکن Drn است."))
-    elif action.startswith("admin:audit:page:"):
-        title,kb=_admin_audit_page(int(action.rsplit(":",1)[1]),lang); await q.edit_message_text(title,parse_mode="HTML",reply_markup=kb)
     elif action == "admin:subs" or action.startswith("admin:subs:page:"):
         if user_id != ADMIN_ID or not admin_session_active(user_id): await ask_admin_password(update,context); return
         page=int(action.rsplit(":",1)[1]) if action.startswith("admin:subs:page:") else 0
@@ -3972,8 +4479,8 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         rows = []
         for i, (mid, label) in enumerate(img_models_ui):
             required_plan = subscription_model_required_plan(mid, "image")
-            locked = plan == "free" or (required_plan == "max" and plan != "max")
-            tier_label = " · MAX" if required_plan == "max" else ""
+            locked = plan == "free" or (required_plan == "pro" and plan != "pro")
+            tier_label = " · Pro" if required_plan == "pro" else ""
             rows.append([InlineKeyboardButton(label + tier_label + (" 🔒" if locked else ""), callback_data=f"kaya_image_model:{i}")])
         rows.append([
             InlineKeyboardButton(t(lang, "back_to_img"), callback_data="image"),
@@ -4286,19 +4793,19 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif action in ("nsfw:text:toggle", "nsfw:image:toggle", "nsfw:toggle", "subscription:nsfw"):
         kind = "image" if action == "nsfw:image:toggle" else "text"
         plan = current_subscription_plan(user_id)
-        if plan not in ("pro", "max"):
-            await q.answer("برای تغییر قفل، اشتراک فعال Pro یا MAX لازم است." if lang != "en" else "An active Pro or MAX subscription is required.", show_alert=True)
+        if plan not in ("plus", "pro"):
+            await q.answer("برای تغییر قفل، اشتراک فعال Plus یا Pro لازم است." if lang != "en" else "An active Plus or Pro subscription is required.", show_alert=True)
             return
         column = "nsfw_image_locked" if kind == "image" else "nsfw_text_locked"
         with db() as c:
             now = datetime.now(timezone.utc)
             changed = c.execute(
                 f"UPDATE subscriptions SET {column}=CASE WHEN {column}=1 THEN 0 ELSE 1 END,updated_at=? "
-                "WHERE user_id=? AND plan IN ('pro','max') AND expires_at>?",
+                "WHERE user_id=? AND plan IN ('plus','pro') AND expires_at>?",
                 (now.isoformat(), int(user_id), now.isoformat()),
             ).rowcount
         if not changed:
-            await q.answer("اشتراک فعال Pro یا MAX لازم است." if lang != "en" else "An active Pro or MAX subscription is required.", show_alert=True)
+            await q.answer("اشتراک فعال Plus یا Pro لازم است." if lang != "en" else "An active Plus or Pro subscription is required.", show_alert=True)
             return
         locked = subscription_nsfw_locked(user_id, kind)
         section = "تصویر" if kind == "image" else "متن"
@@ -4327,7 +4834,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
     elif action.startswith("subscription:details:"):
         plan = action.rsplit(":", 1)[1].lower()
-        if plan not in ("free", "go", "plus", "pro", "max"):
+        if plan not in ("free", "go", "plus", "pro"):
             await q.answer("پلن نامعتبر است." if lang != "en" else "Invalid plan.", show_alert=True)
             return
         await q.edit_message_text(
@@ -4343,47 +4850,32 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer("در حال ساخت فاکتور اشتراک…" if lang != "en" else "Creating subscription invoice…")
         amount_toman = SUBSCRIPTION_PRICES_TOMAN[plan]
         amount_rial = amount_toman * 10
-        grant_tenths = subscription_grant_tenths(plan)
-        grant_tokens = grant_tenths / 10.0
         now = datetime.now(timezone.utc).isoformat()
         with db() as c:
-            cur = c.execute("INSERT INTO payment_requests(user_id,tokens,amount_rial,status,reference,created_at,plan,wallet_tenths) VALUES(?,?,?,'awaiting_payment','',?,?,?)",
-                            (int(user_id), int(grant_tokens), int(amount_rial), now, plan, int(grant_tenths)))
+            cur = c.execute("INSERT INTO payment_requests(user_id,tokens,amount_rial,status,reference,created_at,plan,wallet_tenths) VALUES(?,0,?,'awaiting_payment','',?,?,0)",
+                            (int(user_id), int(amount_rial), now, plan))
             req_id = cur.lastrowid
-        pay_url, gw_err = await gateway_create_payment(req_id, amount_rial, f"Drn AI {plan.upper()} 30-day subscription + Drn tokens")
+        pay_url, gw_err = await gateway_create_payment(req_id, amount_rial, f"Drn AI {plan.upper()} 30-day subscription")
         extra = ("\n\nدرگاه پرداخت آنلاین فعال است." if lang != "en" else "\n\nOnline payment is available.") if pay_url else ""
         if not pay_url and gw_err:
             logging.getLogger("drn").warning("subscription gateway unavailable for invoice %s: %s", req_id, gw_err)
         plan_label = plan.upper()
         if lang == "en":
-            invoice = (f"<b>Drn AI {plan_label} · 30 days</b>\nPrice: <b>{amount_toman:,} Toman</b>\nIncluded wallet credit: <b>{grant_tokens:,.1f} Drn</b>{' (includes +25% bonus)' if plan == 'max' else ''}\nPayment details: <code>{html_escape(BANK_DETAILS)}</code>{extra}\n\nAfter payment, submit the invoice for approval.")
+            invoice = (f"<b>Drn AI {plan_label} · 30 days</b>\nPrice: <b>{amount_toman:,} Toman</b>\nUsage is included in daily plan quotas.\nPayment details: <code>{html_escape(BANK_DETAILS)}</code>{extra}\n\nAfter payment, submit the invoice for approval.")
         else:
-            invoice = (f"<b>فاکتور اشتراک {plan_label} · ۳۰ روز</b>\nمبلغ: <b>{amount_toman:,} تومان</b>\nاعتبار توکن همراه اشتراک: <b>{grant_tokens:,.1f} توکن Drn</b>{' (شامل ۲۵٪ هدیه MAX)' if plan == 'max' else ''}\nاطلاعات واریز: <code>{html_escape(BANK_DETAILS)}</code>{extra}\n\nپس از پرداخت، گزینه تأیید پرداخت را بزن.")
+            invoice = (f"<b>فاکتور اشتراک {plan_label} · ۳۰ روز</b>\nمبلغ: <b>{amount_toman:,} تومان</b>\nمصرف مدل‌ها از سهمیه روزانه پلن انجام می‌شود.\nاطلاعات واریز: <code>{html_escape(BANK_DETAILS)}</code>{extra}\n\nپس از پرداخت، گزینه تأیید پرداخت را بزن.")
         await q.edit_message_text(invoice, parse_mode="HTML", reply_markup=wallet_invoice_keyboard(lang, req_id, pay_url=pay_url))
-    elif action.startswith("wallet:buy:"):
-        await q.answer("شارژ کیف پول مستقل حذف شده؛ اعتبار با خرید اشتراک اضافه می‌شود." if lang != "en" else "Standalone top-ups are disabled; wallet credit comes with subscriptions.", show_alert=True)
-        await q.edit_message_text(subscription_text(user_id, lang=lang), parse_mode="HTML", reply_markup=subscription_keyboard(user_id, lang=lang))
+    elif action.startswith("wallet:buy:") or action in ("wallet:promo", "wallet:ref"):
+        await q.answer(
+            "کیف پول، شارژ و پاداش توکنی غیرفعال‌اند؛ مصرف از سهمیه اشتراک است."
+            if lang != "en" else "Wallet top-ups and token rewards are disabled; usage comes from subscription quotas.",
+            show_alert=True,
+        )
+        await q.edit_message_text(
+            subscription_text(user_id, lang=lang), parse_mode="HTML",
+            reply_markup=subscription_keyboard(user_id, lang=lang),
+        )
         return
-        try:
-            tokens = int(action.rsplit(":", 1)[1])
-            if tokens not in (100, 500, 1000, 5000):
-                raise ValueError
-        except ValueError:
-            await q.answer("بسته شارژ نامعتبر است." if lang != "en" else "Invalid token package.", show_alert=True)
-            return
-        req_id, amount = wallet_create_payment(user_id, tokens)
-        pay_url, gw_err = await gateway_create_payment(req_id, amount, f"Drn AI wallet top-up {tokens} Drn")
-        extra = ("\n\nدرگاه پرداخت آنلاین فعال است." if lang != "en" else "\n\nOnline payment is available.") if pay_url else ""
-        if not pay_url and gw_err:
-            logging.getLogger("drn").warning("wallet gateway unavailable for invoice %s: %s", req_id, gw_err)
-        invoice = (f"<b>فاکتور شارژ کیف پول · #{req_id}</b>\nبسته: <b>{tokens:,} توکن Drn</b>\nمبلغ: <b>{amount:,} ریال</b>\nاطلاعات پرداخت: <code>{html_escape(BANK_DETAILS)}</code>{extra}\n\nپس از پرداخت، گزینه تأیید را بزن." if lang != "en" else f"<b>Drn Wallet Top-up · #{req_id}</b>\nPackage: <b>{tokens:,} Drn</b>\nAmount: <b>{amount:,} IRR</b>\nPayment details: <code>{html_escape(BANK_DETAILS)}</code>{extra}\n\nAfter payment, submit for review.")
-        await q.edit_message_text(invoice, parse_mode="HTML", reply_markup=wallet_invoice_keyboard(lang, req_id, pay_url=pay_url))
-    elif action == "wallet:promo":
-        context.user_data["awaiting_promo_code"] = True
-        await q.edit_message_text(t(lang, "wallet_promo_prompt"), parse_mode="HTML", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(t(lang,"back_to_wallet"),callback_data="wallet")]]))
-    elif action == "wallet:ref":
-        link = f"https://t.me/{(await context.bot.get_me()).username}?start=ref_{user_id}"
-        await q.edit_message_text(t(lang, "wallet_ref_text", link=link, bonus=REFERRAL_BONUS_TOKENS), parse_mode="HTML", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(t(lang,"back_to_wallet"),callback_data="wallet")]]))
     elif action.startswith("payment:verify:"):
         try:
             request_id = int(action.rsplit(":", 1)[1])
@@ -4395,11 +4887,13 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not req:
             await q.answer(b(lang, "فاکتور یافت نشد.", "Invoice not found."), show_alert=False)
             return
-        if req["plan"] not in ("go", "plus", "pro", "max", "wallet", ""):
-            await q.answer("نوع فاکتور پشتیبانی نمی‌شود." if lang != "en" else "Unsupported invoice type.", show_alert=False)
+        raw_plan = str(req["plan"] or "").lower()
+        plan = normalize_subscription_plan(raw_plan)
+        if plan not in ("go", "plus", "pro"):
+            await q.answer("فاکتورهای کیف پول غیرفعال‌اند؛ فقط فاکتور اشتراک قابل تأیید است.", show_alert=True)
             return
         if req["status"] == "approved":
-            await q.answer(b(lang, "این ✅ فاکتور قبلاً تأیید و شارژ شده است.", "✅ This invoice has already been approved and credited."), show_alert=False)
+            await q.answer(b(lang, "این فاکتور قبلاً تأیید شده است.", "This invoice has already been approved."), show_alert=False)
             return
         if req["status"] == "rejected":
             await q.answer(b(lang, "این فاکتور منقضی یا لغو شده است.", "This invoice has expired or was cancelled."), show_alert=False)
@@ -4409,97 +4903,109 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not ok:
             await q.answer((f"⏳ هنوز تأیید نشده: {err[:120]}" if lang != "en" else f"⏳ Not confirmed yet: {err[:120]}"), show_alert=False)
             return
-        credit_gateway_payment(request_id, ref_id)
-        if req["plan"] not in ("go", "plus", "pro", "max"):
-            grant_referral_on_first_approval(user_id)
+        if not credit_gateway_payment(request_id, ref_id):
+            await q.answer("فاکتور قبلاً پردازش شده یا قابل تأیید نیست.", show_alert=True)
+            return
         await q.edit_message_text(
-            ((f"پرداخت ✅ تأیید شد؛ اشتراک {req['plan'].upper()} فعال شد و {int(req['wallet_tenths'] or subscription_grant_tenths(req['plan']))/10:,.1f} توکن Drn اضافه شد.\nکد پیگیری: <code>{html_escape(ref_id)}</code>" if lang != "en" else f"✅ {req['plan'].upper()} activated and {int(req['wallet_tenths'] or subscription_grant_tenths(req['plan']))/10:,.1f} Drn credited.\nReference: <code>{html_escape(ref_id)}</code>") if req["plan"] in ("go", "plus", "pro", "max") else (f"پرداخت ✅ خودکار فاکتور #{request_id} تأیید شد و <b>{req['tokens']} توکن</b> به کیف پولت اضافه شد.\nکد پیگیری: <code>{html_escape(ref_id)}</code>" if lang != "en" else f"✅ Invoice #{request_id} was paid successfully. <b>{req['tokens']} tokens</b> were added to your wallet.\nReference: <code>{html_escape(ref_id)}</code>")),
+            (f"پرداخت تأیید شد؛ اشتراک {plan.upper()} فعال شد. مصرف از سهمیه روزانه انجام می‌شود.\nکد پیگیری: <code>{html_escape(ref_id)}</code>"
+             if lang != "en" else f"Payment confirmed; {plan.upper()} is active. Usage is included in rolling usage credits.\nReference: <code>{html_escape(ref_id)}</code>"),
             parse_mode="HTML",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(("کیف پول 💰" if lang != "en" else "💰 Wallet") if req["plan"] not in ("go", "plus", "pro", "max") else ("اشتراک 👑 VIP" if lang != "en" else "👑 Subscription"), callback_data="wallet" if req["plan"] not in ("go", "plus", "pro", "max") else "subscriptions")], [InlineKeyboardButton(t(lang, "main_menu_btn"), callback_data="home")]]),
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("اشتراک 👑" if lang != "en" else "👑 Subscription", callback_data="subscriptions")],
+                [InlineKeyboardButton(t(lang, "main_menu_btn"), callback_data="home")],
+            ]),
         )
     elif action.startswith("payment:submitted:"):
         request_id = int(action.rsplit(":", 1)[1])
         with db() as c:
-            req = c.execute("SELECT * FROM payment_requests WHERE id=? AND user_id=?", (request_id, user_id)).fetchone()
-            if req and req["plan"] not in ("go", "plus", "pro", "max", "wallet", ""):
-                await q.answer("نوع فاکتور پشتیبانی نمی‌شود." if lang != "en" else "Unsupported invoice type.", show_alert=False)
+            req = c.execute(
+                "SELECT * FROM payment_requests WHERE id=? AND user_id=?",
+                (request_id, user_id),
+            ).fetchone()
+            if not req or str(req["plan"] or "").lower() not in ("go", "plus", "pro"):
+                await q.answer("فاکتورهای کیف پول غیرفعال‌اند؛ فقط فاکتور اشتراک قابل ثبت است.", show_alert=True)
                 return
-            if not req or req["status"] not in ("awaiting_payment", "awaiting_reference"):
+            if req["status"] not in ("awaiting_payment", "awaiting_reference"):
                 await q.answer(b(lang, "این درخواست وجود ندارد یا قبلاً ثبت شده است.", "This request does not exist or was already submitted."), show_alert=False)
                 return
-            cur = c.execute("UPDATE payment_requests SET status='review' WHERE id=? AND user_id=? AND status IN ('awaiting_payment','awaiting_reference')", (request_id, user_id))
+            cur = c.execute(
+                "UPDATE payment_requests SET status='review' WHERE id=? AND user_id=? AND status IN ('awaiting_payment','awaiting_reference')",
+                (request_id, user_id),
+            )
             if cur.rowcount != 1:
                 await q.answer(b(lang, "این درخواست قبلاً ثبت شده است.", "This request has already been submitted."), show_alert=False)
                 return
+        plan = normalize_subscription_plan(str(req["plan"]).lower())
         await q.edit_message_text(
             t(lang, "invoice_submitted", req_id=request_id),
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(("کیف پول 💰" if lang != "en" else "💰 Wallet") if req["plan"] not in ("go", "plus", "pro", "max") else ("اشتراک 👑 VIP" if lang != "en" else "👑 Subscription"), callback_data="wallet" if req["plan"] not in ("go", "plus", "pro", "max") else "subscriptions")], [InlineKeyboardButton(t(lang, "main_menu_btn"), callback_data="home")]])
+            reply_markup=InlineKeyboardMarkup([
+                [InlineKeyboardButton("اشتراک 👑" if lang != "en" else "👑 Subscription", callback_data="subscriptions")],
+                [InlineKeyboardButton(t(lang, "main_menu_btn"), callback_data="home")],
+            ]),
         )
         try:
             await context.application.bot.send_message(
                 chat_id=ADMIN_ID,
                 text=(
-                    "<b>اعلام 💳 پرداخت جدید</b>\\n"
-                    + f"کاربر: <code>{req['user_id']}</code>\\nدرخواست: #{request_id}\\nمحصول: "
-                    + (f"اشتراک {req['plan'].upper()} · ۳۰ روز + {int(req['wallet_tenths'] or subscription_grant_tenths(req['plan'])) / 10:,.1f} توکن"
-                       if req["plan"] in ("go", "plus", "pro", "max") else f"{req['tokens']} توکن")
-                    + f"\\nمبلغ: <b>{req['amount_rial']:,} ریال</b>\\nشماره پیگیری دریافت نمی‌شود؛ واریز را در گردش حساب بررسی کن."
+                    "<b>اعلام 💳 پرداخت اشتراک جدید</b>\n"
+                    + f"کاربر: <code>{req['user_id']}</code>\nدرخواست: #{request_id}\n"
+                    + f"پلن: <b>{plan.upper()}</b> · ۳۰ روز\n"
+                    + f"مبلغ: <b>{req['amount_rial']:,} ریال</b>\n"
+                    + "واریز را در گردش حساب بررسی کن."
                 ),
                 parse_mode="HTML",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("تأیید ✅ و شارژ", callback_data=f"payment:approve:{request_id}"), InlineKeyboardButton("رد ❌", callback_data=f"payment:reject:{request_id}")]])
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("تأیید اشتراک ✅", callback_data=f"payment:approve:{request_id}"),
+                    InlineKeyboardButton("رد ❌", callback_data=f"payment:reject:{request_id}"),
+                ]]),
             )
         except Exception:
             pass
     elif action.startswith("payment:approve:") or action.startswith("payment:reject:"):
-        if user_id != ADMIN_ID:
-            await q.answer(t(lang, "admin_denied"), show_alert=False); return
-        parts=action.split(":"); decision=parts[1]; req_id=int(parts[2])
+        if user_id != ADMIN_ID or not admin_session_active(user_id):
+            await q.answer(t(lang, "admin_denied"), show_alert=False)
+            return
+        parts = action.split(":")
+        decision = parts[1]
+        req_id = int(parts[2])
         with db() as c:
-            req=c.execute("SELECT * FROM payment_requests WHERE id=?",(req_id,)).fetchone()
-            if req and req["plan"] not in ("go", "plus", "pro", "max", "wallet", ""):
-                await q.answer("نوع فاکتور پشتیبانی نمی‌شود." if lang != "en" else "Unsupported invoice type.", show_alert=False); return
+            req = c.execute("SELECT * FROM payment_requests WHERE id=?", (req_id,)).fetchone()
             if not req or req["status"] != "review":
-                await q.answer(b(lang, "این درخواست قبلاً بررسی شده یا وجود ندارد.", "This request was already reviewed or does not exist."),show_alert=False); return
+                await q.answer("این درخواست قبلاً بررسی شده یا وجود ندارد.", show_alert=False)
+                return
+            raw_plan = str(req["plan"] or "").lower()
+            plan = normalize_subscription_plan(raw_plan)
+            if decision == "approve" and plan not in ("go", "plus", "pro"):
+                await q.answer("فاکتورهای کیف پول غیرفعال‌اند؛ فقط فاکتور اشتراک قابل تأیید است.", show_alert=True)
+                return
             new_status = "approved" if decision == "approve" else "rejected"
-            cur=c.execute("UPDATE payment_requests SET status=?,reviewed_at=? WHERE id=? AND status='review'",
-                          (new_status,datetime.now(timezone.utc).isoformat(),req_id))
-            if cur.rowcount != 1:
-                await q.answer(b(lang, "این درخواست هم‌زمان بررسی شده است.", "This request is being reviewed by another admin."),show_alert=False); return
-            if decision == "approve":
-                if req["plan"] in ("go", "plus", "pro", "max"):
-                    pass  # combined subscription + token credit is applied after payment commit
-                else:
-                    tenths=int(req["tokens"])*10
-                    c.execute("INSERT OR IGNORE INTO wallets(user_id) VALUES(?)",(req["user_id"],))
-                    c.execute("UPDATE wallets SET balance_tenths=balance_tenths+?,purchased_tenths=purchased_tenths+? WHERE user_id=?",
-                              (tenths,tenths,req["user_id"]))
-                    c.execute("INSERT INTO wallet_transactions(user_id,delta_tenths,kind,description,created_at) VALUES(?,?,?,?,?)",
-                              (req["user_id"],tenths,"purchase",f"تأیید پرداخت #{req_id}",datetime.now(timezone.utc).isoformat()))
-        ref_bonus_user = None
-        if decision == "approve":
-            if req["plan"] in ("go", "plus", "pro", "max"):
-                credit_subscription_purchase(int(req["user_id"]), req["plan"], req_id, req["created_at"], wallet_tenths=req["wallet_tenths"])
-            else:
-                ref_bonus_user = grant_referral_on_first_approval(int(req["user_id"]))
+            changed = c.execute(
+                "UPDATE payment_requests SET status=?,reviewed_at=? WHERE id=? AND status='review'",
+                (new_status, datetime.now(timezone.utc).isoformat(), req_id),
+            ).rowcount
+            if changed != 1:
+                await q.answer("این درخواست هم‌زمان بررسی شده است.", show_alert=False)
+                return
         notify_err = ""
-        try:
-            if decision == "approve":
-                u_lang = get_user_lang(int(req["user_id"]))
-                await context.application.bot.send_message(chat_id=req["user_id"], text=(f"اشتراک {req['plan'].upper()} فعال شد و {int(req['wallet_tenths'] or subscription_grant_tenths(req['plan']))/10:,.1f} توکن Drn اضافه شد." if req["plan"] in ("go", "plus", "pro", "max") else t(u_lang, "pay_approved_user", tokens=req["tokens"])))
-                if ref_bonus_user:
-                    try:
-                        r_lang = get_user_lang(int(ref_bonus_user))
-                        await context.application.bot.send_message(chat_id=ref_bonus_user, text=t(r_lang, "pay_ref_bonus_admin", bonus=REFERRAL_BONUS_TOKENS))
-                    except Exception:
-                        pass
-            else:
-                u_lang = get_user_lang(int(req["user_id"]))
-                await context.application.bot.send_message(chat_id=req["user_id"], text=t(u_lang, "pay_rejected_user", req_id=req_id))
-        except Exception:
-            notify_err = "\n(ارسال پیام به کاربر ممکن نشد؛ ممکن است ربات را بلاک کرده باشد.)"
         if decision == "approve":
-            await q.edit_message_text((f"پرداخت ✅ #{req_id} تأیید شد؛ اشتراک {req['plan'].upper()} و {int(req['wallet_tenths'] or subscription_grant_tenths(req['plan']))/10:,.1f} توکن برای کاربر {req['user_id']} فعال شد.{notify_err}" if req["plan"] in ("go", "plus", "pro", "max") else f"پرداخت ✅ #{req_id} تأیید شد؛ {req['tokens']} توکن به کاربر {req['user_id']} اضافه شد.{notify_err}"))
+            credit_subscription_purchase(int(req["user_id"]), plan, req_id, req["created_at"], wallet_tenths=0)
+            try:
+                await context.application.bot.send_message(
+                    chat_id=req["user_id"],
+                    text=f"اشتراک {plan.upper()} فعال شد. مصرف مدل‌ها از سهمیه روزانه پلن انجام می‌شود."
+                )
+            except Exception:
+                notify_err = "\n(ارسال پیام به کاربر ممکن نشد.)"
+            await q.edit_message_text(
+                f"پرداخت #{req_id} تأیید شد؛ اشتراک {plan.upper()} برای کاربر {req['user_id']} فعال شد.{notify_err}"
+            )
         else:
+            try:
+                await context.application.bot.send_message(
+                    chat_id=req["user_id"], text=t(get_user_lang(int(req["user_id"])), "pay_rejected_user", req_id=req_id)
+                )
+            except Exception:
+                notify_err = "\n(ارسال پیام به کاربر ممکن نشد.)"
             await q.edit_message_text(f"درخواست پرداخت #{req_id} رد شد.{notify_err}")
     elif action.startswith("payment:cancel:"):
         request_id = int(action.rsplit(":", 1)[1])
@@ -4519,8 +5025,11 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ]),
         )
     elif action.startswith("paid_ws:") or action == "subscription:websearch:toggle":
-        if current_subscription_plan(user_id) not in ("plus", "pro", "max"):
-            await q.answer("برای وب‌سرچ، اشتراک Plus یا بالاتر لازم است." if lang != "en" else "A Plus or higher subscription is required for Web Search.", show_alert=True)
+        if current_subscription_plan(user_id) not in ("go", "plus", "pro"):
+            await q.answer("برای وب‌سرچ، اشتراک GO یا بالاتر لازم است." if lang != "en" else "A Go or higher subscription is required for Web Search.", show_alert=True)
+            return
+        if not PAID_WEB_SEARCH_ENABLED:
+            await q.answer("وب‌سرچ موقتاً توسط سرور غیرفعال است." if lang != "en" else "Web Search is temporarily disabled by the server.", show_alert=True)
             return
         requested = action.split(":", 1)[1] if action.startswith("paid_ws:") else None
         if requested not in ("on", "off"):
@@ -4529,7 +5038,7 @@ async def menu_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             row = c.execute("SELECT web_search_enabled FROM subscriptions WHERE user_id=?", (int(user_id),)).fetchone()
             current = bool(row[0]) if row else False
             new_value = (requested != "off") if requested in ("on", "off") else not current
-            c.execute("UPDATE subscriptions SET web_search_enabled=?,updated_at=? WHERE user_id=? AND plan IN ('plus','pro','max')",
+            c.execute("UPDATE subscriptions SET web_search_enabled=?,updated_at=? WHERE user_id=? AND plan IN ('go','plus','pro')",
                       (1 if new_value else 0, datetime.now(timezone.utc).isoformat(), int(user_id)))
         context.user_data["_user_id"] = user_id
         context.user_data["paid_web_search_mode"] = "on" if new_value else "off"
@@ -4739,24 +5248,22 @@ def welcome_text(first_name="", lang="fa"):
     name = f" {first_name}" if first_name else ""
     if lang == "en":
         return (
-            f"Hi{name} 👋 Welcome to <b>Drn AI</b> (v{BOT_VERSION})! ✨\n\n"
-            "🆓 <b>Free Tier</b>\n"
-            "• Free text: up to 10 messages/day; free images: 1 image/day. Resets at 00:00 Tehran time.\n"
-            "• Free models may be slower and may have queues.\n\n"
-            "👑 <b>Go / Plus / Pro / MAX Subscriptions</b>\n"
-            "• Every purchase unlocks its models/features and adds Drn usage tokens.\n"
-            "• MAX includes 25% extra Drn tokens.\n\n"
+            f"Hi{name} 👋 Welcome to <b>Drn AI</b> (v{BOT_VERSION})! ✨\\n\\n"
+            "🆓 <b>Free Tier</b>\\n"
+            "• Free text: up to 10 messages/day; free images: 1 image/day. Resets at 00:00 Tehran time.\\n"
+            "• Free models may be slower and may have queues.\\n\\n"
+            "👑 <b>Go / Plus / Pro Subscriptions</b>\\n"
+            "• Paid model usage is included in daily subscription quotas.\\n\\n"
             "Choose a section below 👇"
         )
     return (
-        f"سلام{name} 👋 به <b>Drn AI</b> (نسخه {BOT_VERSION}) خوش آمدی! ✨\n\n"
-        "<b>بخش 🆓 رایگان</b>\n"
-        "• متن رایگان: حداکثر ۱۰ پیام در روز؛ تصویر رایگان: ۱ تصویر در روز. تمدید سهمیه ساعت ۰۰:۰۰ به وقت تهران.\n"
-        "• مدل‌های رایگان ممکن است کندتر باشند یا در صف قرار بگیرند.\n\n"
-        "<b>اشتراک‌های Go، Plus، Pro و MAX 👑</b>\n"
-        "• خرید اشتراک هم‌زمان دسترسی مدل‌ها و توکن مصرف را فعال می‌کند.\n"
-        "• پلن MAX شامل ۲۵٪ توکن هدیه بیشتر است.\n\n"
-        "برای مشاهده پلن‌ها و موجودی توکن Drn، بخش اشتراک و کیف پول را باز کن 👇"
+        f"سلام{name} 👋 به <b>Drn AI</b> (نسخه {BOT_VERSION}) خوش آمدی! ✨\\n\\n"
+        "<b>بخش 🆓 رایگان</b>\\n"
+        "• متن رایگان: حداکثر ۱۰ پیام در روز؛ تصویر رایگان: ۱ تصویر در روز. تمدید سهمیه ساعت ۰۰:۰۰ به وقت تهران.\\n"
+        "• مدل‌های رایگان ممکن است کندتر باشند یا در صف قرار بگیرند.\\n\\n"
+        "<b>اشتراک‌های Go، Plus و Pro 👑</b>\\n"
+        "• مصرف مدل‌های پولی از سهمیه روزانه اشتراک انجام می‌شود.\\n\\n"
+        "برای مشاهده پلن‌ها و سهمیه مصرف، بخش اشتراک را باز کن 👇"
     )
 
 
@@ -4821,15 +5328,35 @@ async def chat_with_failover(provider, messages, model, user_id, max_tokens, all
         res = await chat_completion(provider, messages, model, user_id=user_id, max_tokens=max_tokens)
         return (*res, provider)
     except Exception as first_error:
+        # Never retry after a streamed delta or an explicit user cancellation.
+        cancel_event = STREAM_CANCEL_EVENT.get()
+        if STREAM_DELTA_EMITTED.get() or (cancel_event is not None and cancel_event.is_set()):
+            raise
         if allow_failover:
             alternates = (paid_text_alternates(user_id, model) if provider == "kaya"
                           else free_alternates(provider, model, vision=vision))
-            for alt_provider, alt_model in alternates:
+            PERF_LOG.warning(
+                "provider_failover_started trace=%s primary_provider=%s primary_model=%s error_type=%s alternate_count=%d",
+                REQUEST_TRACE_ID.get(), provider, model, type(first_error).__name__, len(alternates),
+            )
+            for attempt, (alt_provider, alt_model) in enumerate(alternates, start=1):
                 try:
                     res = await chat_completion(alt_provider, messages, alt_model, user_id=user_id, max_tokens=max_tokens)
+                    PERF_LOG.info(
+                        "provider_failover_succeeded trace=%s attempt=%d provider=%s model=%s",
+                        REQUEST_TRACE_ID.get(), attempt, alt_provider, alt_model,
+                    )
                     return (*res, alt_provider)
-                except Exception:
+                except Exception as alt_error:
+                    PERF_LOG.warning(
+                        "provider_failover_attempt_failed trace=%s attempt=%d provider=%s model=%s error_type=%s",
+                        REQUEST_TRACE_ID.get(), attempt, alt_provider, alt_model, type(alt_error).__name__,
+                    )
                     continue
+        PERF_LOG.error(
+            "provider_failover_exhausted trace=%s provider=%s model=%s error_type=%s",
+            REQUEST_TRACE_ID.get(), provider, model, type(first_error).__name__,
+        )
         raise first_error
 
 
@@ -4856,30 +5383,9 @@ def vip_daily_allowed(user_id: int, needed_tenths: int) -> tuple[bool, int]:
     return (used_t + int(needed_tenths) <= limit_t), max(0, limit_t - used_t)
 
 def redeem_promo_code(user_id: int, raw_code: str, lang: str = "fa") -> tuple[bool, str]:
-    code = re.sub(r"[^A-Z0-9_-]", "", (raw_code or "").strip().upper())
-    if not code:
-        return False, b(lang, "کد تخفیف نامعتبر است.", "Invalid promo code.")
-    now = datetime.now(timezone.utc).isoformat()
-    with db() as c:
-        row = c.execute("SELECT code, tokens, max_uses, used_count, active FROM promo_codes WHERE code=?", (code,)).fetchone()
-        if not row or int(row["active"]) != 1:
-            return False, b(lang, "این کد تخفیف وجود ندارد یا غیرفعال است.", "This promo code does not exist or is inactive.")
-        if int(row["used_count"]) >= int(row["max_uses"]):
-            return False, b(lang, "ظرفیت استفاده از این کد تخفیف تمام شده است.", "This promo code has reached its usage limit.")
-        dup = c.execute("SELECT 1 FROM promo_redemptions WHERE code=? AND user_id=?", (code, user_id)).fetchone()
-        if dup:
-            return False, b(lang, "شما قبلاً از این کد تخفیف استفاده کرده‌اید.", "You have already redeemed this promo code.")
-        cur = c.execute(
-            "UPDATE promo_codes SET used_count=used_count+1 WHERE code=? AND used_count<max_uses AND active=1",
-            (code,),
-        )
-        if cur.rowcount != 1:
-            return False, b(lang, "ظرفیت استفاده از این کد تخفیف تمام شده است.", "This promo code has reached its usage limit.")
-        c.execute("INSERT INTO promo_redemptions(code,user_id,redeemed_at) VALUES(?,?,?)", (code, user_id, now))
-        tokens = int(row["tokens"])
-    wallet_add_tokens(user_id, tokens, f"کد تخفیف {code}", kind="gift")
-    return True, (f"کد ✅ <b>{html_escape(code)}</b> اعمال شد و <b>{tokens} توکن</b> به کیف پولت اضافه شد."
-                  if lang != "en" else f"✅ Promo code <b>{html_escape(code)}</b> applied. <b>{tokens} tokens</b> were added to your wallet.")
+    """Legacy wallet promo redemption is disabled; promo history remains intact."""
+    return False, b(lang, "کدهای شارژ کیف پول غیرفعال‌اند؛ سهمیه مصرف از اشتراک تأمین می‌شود.",
+                     "Wallet promo codes are disabled; usage is included in subscription quotas.")
 
 def attach_referral(referred_user_id: int, referrer_user_id: int):
     if not referrer_user_id or referrer_user_id == referred_user_id:
@@ -4891,24 +5397,8 @@ def attach_referral(referred_user_id: int, referrer_user_id: int):
         )
 
 def grant_referral_on_first_approval(referred_user_id: int):
-    if REFERRAL_BONUS_TOKENS <= 0:
-        return None
-    with db() as c:
-        row = c.execute(
-            "SELECT referrer_user_id, rewarded FROM referrals WHERE referred_user_id=?",
-            (referred_user_id,),
-        ).fetchone()
-        if not row or int(row["rewarded"]) == 1:
-            return None
-        referrer_id = int(row["referrer_user_id"])
-        cur = c.execute(
-            "UPDATE referrals SET rewarded=1 WHERE referred_user_id=? AND rewarded=0",
-            (referred_user_id,),
-        )
-        if cur.rowcount != 1:
-            return None
-    wallet_add_tokens(referrer_id, REFERRAL_BONUS_TOKENS, f"پاداش معرفی کاربر {referred_user_id}", kind="gift")
-    return referrer_id
+    """Referral records are retained, but no wallet credit is issued."""
+    return None
 
 def wallet_history_lines(user_id, limit=5, lang="fa"):
     is_en = (lang == "en")
@@ -4972,14 +5462,10 @@ class DiscreetBot(ExtBot):
             raise
 
 def subscription_file_max_bytes(plan: str) -> int:
-    """Per-plan document upload cap; Telegram cloud Bot API downloads up to 20 MB."""
-    return {
-        "free": 2 * 1024 * 1024,
-        "go": 5 * 1024 * 1024,
-        "plus": 10 * 1024 * 1024,
-        "pro": 20 * 1024 * 1024,
-        "max": 20 * 1024 * 1024,
-    }.get(str(plan or "free").lower(), 2 * 1024 * 1024)
+    """Per-plan maximum document size for app and Telegram upload paths."""
+    return SUBSCRIPTION_FILE_MAX_BYTES.get(
+        normalize_subscription_plan(plan), SUBSCRIPTION_FILE_MAX_BYTES["free"]
+    )
 
 def _drn_extract_uploaded_document(filename: str, mime_type: str, raw: bytes, max_bytes: int = 10 * 1024 * 1024) -> str:
     """Extract text from common office/text uploads without changing provider APIs."""
@@ -5104,42 +5590,6 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 fails_map[update.effective_user.id] = rec
                 await update.effective_message.reply_text(t(lang, "admin_pw_wrong", count=rec["count"]))
         return
-    if context.user_data.get("admin_user_search_pending"):
-        context.user_data["admin_user_search_pending"]=False
-        if update.effective_user.id != ADMIN_ID or not admin_session_active(ADMIN_ID):
-            await update.message.reply_text(t(get_user_lang(update.effective_user.id,context),"admin_denied")); return
-        query=(update.message.text or "").strip()[:80]
-        if not query: await update.message.reply_text("عبارت جست‌وجو خالی است."); return
-        with db() as c:
-            if query.isdigit(): rows=c.execute("SELECT user_id FROM bot_users WHERE user_id=? LIMIT 8",(int(query),)).fetchall()
-            else: rows=c.execute("SELECT user_id FROM bot_users WHERE username LIKE ? OR first_name LIKE ? ORDER BY last_seen DESC LIMIT 8",(f"%{query.lstrip('@')}%",f"%{query}%")).fetchall()
-        if not rows: await update.message.reply_text("کاربری پیدا نشد." if get_user_lang(ADMIN_ID,context)!="en" else "No users found."); return
-        kb=InlineKeyboardMarkup([[InlineKeyboardButton(str(r["user_id"]),callback_data=f"admin:user:{r['user_id']}")] for r in rows]+[[InlineKeyboardButton("↩️ کاربران",callback_data="admin:users:page:0")]])
-        await update.message.reply_text("نتایج جست‌وجو:" if get_user_lang(ADMIN_ID,context)!="en" else "Search results:",reply_markup=kb); return
-    if context.user_data.get("admin_wallet_adjust_user") is not None:
-        target=int(context.user_data.pop("admin_wallet_adjust_user"))
-        if update.effective_user.id != ADMIN_ID or not admin_session_active(ADMIN_ID):
-            await update.message.reply_text(t(get_user_lang(update.effective_user.id,context),"admin_denied")); return
-        raw=(update.message.text or "").strip()
-        m=re.fullmatch(r"([+-])([0-9]+(?:\.[0-9])?)\s+(.{3,160})",raw)
-        if not m:
-            context.user_data["admin_wallet_adjust_user"]=target
-            await update.message.reply_text("فرمت نامعتبر است؛ مثال: +5 هدیه یا -2 اصلاح اشتباه."); return
-        delta=int((Decimal(m.group(2))*10).quantize(Decimal("1")))*(1 if m.group(1)=="+" else -1)
-        if delta==0 or abs(delta)>1_000_000:
-            context.user_data["admin_wallet_adjust_user"]=target
-            await update.message.reply_text("مقدار خارج از محدوده است."); return
-        now=datetime.now(timezone.utc).isoformat(); reason=m.group(3).strip()
-        with db() as c:
-            c.execute("INSERT OR IGNORE INTO wallets(user_id) VALUES(?)",(target,))
-            cur=c.execute("UPDATE wallets SET balance_tenths=balance_tenths+? WHERE user_id=? AND balance_tenths+?>=0",(delta,target,delta))
-            if cur.rowcount!=1:
-                context.user_data["admin_wallet_adjust_user"]=target
-                await update.message.reply_text("موجودی برای کسر این مقدار کافی نیست."); return
-            c.execute("INSERT INTO wallet_transactions(user_id,delta_tenths,kind,description,created_at) VALUES(?,?,?,?,?)",(target,delta,"admin_adjustment",reason,now))
-        _admin_audit(ADMIN_ID,"wallet_adjustment",target,f"delta_tenths={delta}; reason={reason}")
-        await update.message.reply_text(f"تغییر موجودی ثبت شد: {delta/10:+.1f} Drn برای کاربر {target}.\nدر دفتر تراکنش و گزارش مدیر ثبت شد.")
-        return
     mode = context.user_data.get("mode")
     if mode not in ("text", "image"):
         await update.message.reply_text(t(get_user_lang(update.effective_user.id, context), "choose_start"))
@@ -5176,39 +5626,47 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not subscription_model_allowed(user_id, image_model, "image"):
                 required = subscription_model_required_plan(image_model, "image")
                 msg = subscription_required_message(image_model, "image", lang)
-                await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(("ارتقای اشتراک به MAX" if required == "max" else "ارتقای اشتراک به Pro یا MAX" if required == "pro" else "ارتقای اشتراک به Plus") if lang != "en" else ("Upgrade to MAX" if required == "max" else "Upgrade to Pro or MAX" if required == "pro" else "Upgrade to Plus"), callback_data="subscriptions")]]))
+                await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(("ارتقای اشتراک به Pro" if required == "pro" else "ارتقای اشتراک به Plus") if lang != "en" else ("Upgrade to Pro" if required == "pro" else "Upgrade to Plus"), callback_data="subscriptions")]]))
                 return
             quota_ok, _, _ = reserve_subscription_quota(user_id, "image")
             if not quota_ok:
-                limit = subscription_limits(current_subscription_plan(user_id))[1]
-                await update.message.reply_text((f"سهمیه روزانه تصویر شما ({limit}) تمام شده است." if lang != "en" else f"Your daily image allowance ({limit}) is exhausted."), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("مشاهده اشتراک" if lang != "en" else "Subscription", callback_data="subscriptions")]]))
+                await update.message.reply_text(("سقف اعتبار مصرفی پلن شما در بازه ۶ساعته، ۲۴ساعته یا ۳۰روزه تکمیل شده است." if lang != "en" else "Your plan's rolling usage-credit limit has been reached."), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("مشاهده اشتراک" if lang != "en" else "Subscription", callback_data="subscriptions")]]))
                 return
             image_quota_reserved = True
-            try:
-                image_reserve = wallet_image_reserve_tenths(image_model)
-                image_hold = wallet_reserve(user_id, image_reserve, "image", f"Image preauthorization {image_model}")
-                if not image_hold:
-                    bal = wallet_balance(user_id)
-                    raise RuntimeError(f"موجودی کیف پول کافی نیست. رزرو لازم: {image_reserve/10:.1f} توکن Drn؛ موجودی: {int(bal['balance_tenths'])/10:.1f}. ابتدا کیف پول را شارژ کن.")
-            except Exception as reserve_error:
-                await update.message.reply_text(localize_error(str(reserve_error),lang))
-                return
+            image_reserve = 0
+            image_hold = None
+            if not SUBSCRIPTION_USAGE_ONLY:
+                try:
+                    image_reserve = wallet_image_reserve_tenths(image_model)
+                    image_hold = wallet_reserve(user_id, image_reserve, "image", f"Image preauthorization {image_model}")
+                    if not image_hold:
+                        bal = wallet_balance(user_id)
+                        raise RuntimeError(f"موجودی کیف پول کافی نیست. رزرو لازم: {image_reserve/10:.1f} توکن Drn؛ موجودی: {int(bal['balance_tenths'])/10:.1f}. ابتدا کیف پول را شارژ کن.")
+                except Exception as reserve_error:
+                    release_subscription_quota(user_id, "image")
+                    await update.message.reply_text(localize_error(str(reserve_error),lang))
+                    return
             status_msg = await update.message.reply_text(t(lang, "img_wait_paid"))
-            image_reservation_open = True
+            image_reservation_open = not SUBSCRIPTION_USAGE_ONLY
             image_pending = False
             image_delivered = False
             try:
                 async with kaya_lock(image_model):
                     image_started_at = datetime.now(timezone.utc)
-                    image_before_total = await kaya_account_total_used()
+                    image_before_total = await kaya_account_total_used() if not SUBSCRIPTION_USAGE_ONLY else None
                     image_data, image_usage = await kaya_image_generate(prompt, image_model, allow_nsfw=(not nsfw_locked))
-                    image_after_total = await kaya_account_total_used()
+                    image_after_total = await kaya_account_total_used() if not SUBSCRIPTION_USAGE_ONLY else None
                     if nsfw_locked and kaya_output_flagged_nsfw(image_usage):
                         raise RuntimeError("خروجی توسط نشانگر ایمنی سرویس نامناسب تشخیص داده شد و ارسال نشد.")
-                    final_cost, img_src, img_note, img_cost_credits, img_cost_toman, img_request_id = await resolve_kaya_image_charge(
-                        user_id, image_model, image_usage, before_total=image_before_total,
-                        after_total=image_after_total, started_at=image_started_at)
-                if final_cost is None:
+                    final_cost = None
+                    img_src = "subscription_included"
+                    img_note = "usage included in the active subscription quota"
+                    img_cost_credits = img_cost_toman = img_request_id = None
+                    if not SUBSCRIPTION_USAGE_ONLY:
+                        final_cost, img_src, img_note, img_cost_credits, img_cost_toman, img_request_id = await resolve_kaya_image_charge(
+                            user_id, image_model, image_usage, before_total=image_before_total,
+                            after_total=image_after_total, started_at=image_started_at)
+                if not SUBSCRIPTION_USAGE_ONLY and final_cost is None:
                     rec_id = create_billing_reconciliation(user_id,"image",image_model,image_started_at,image_usage,image_hold,image_reserve,
                         "actual image cost unavailable; no estimated charge; output withheld",response_id=img_request_id,
                         before_total=image_before_total,after_total=image_after_total)
@@ -5216,7 +5674,7 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     image_reservation_open = False
                     image_pending = True
                     raise RuntimeError(f"هزینه واقعی این تصویر هنوز از KayaAI قابل تأیید نیست؛ تصویر ارسال نشد و مبلغ رزروشده برگشت خورد. مورد تطبیق مالی #{rec_id} ثبت شد.")
-                if not wallet_can_settle(user_id,image_reserve,final_cost):
+                if not SUBSCRIPTION_USAGE_ONLY and not wallet_can_settle(user_id,image_reserve,final_cost):
                     rec_id = create_billing_reconciliation(user_id,"image",image_model,image_started_at,image_usage,image_hold,image_reserve,
                         "actual image charge exceeds reserved amount and wallet balance; output withheld",response_id=img_request_id,
                         before_total=image_before_total,after_total=image_after_total,final_tenths=final_cost,actual_cost_toman=img_cost_toman)
@@ -5237,17 +5695,18 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     raw = base64.b64decode(image_data)
                     await update.message.reply_photo(photo=BytesIO(raw), caption=b(lang, f"تصویر ✅ تولید شد\nمدل: {short_model_name(image_model)}", f"✅ Image created\nModel: {short_model_name(image_model)}"))
                 image_delivered = True
-                settled, shortfall = wallet_settle(user_id,image_reserve,final_cost,"image",
-                    f"Image settlement {image_model}; src={img_src}; {img_note}",hold_id=image_hold)
-                if not settled:
-                    rec_id = create_billing_reconciliation(user_id,"image",image_model,image_started_at,image_usage,image_hold,image_reserve,
-                        f"image delivered; settlement deferred; shortfall={shortfall}",response_id=img_request_id,
-                        before_total=image_before_total,after_total=image_after_total,final_tenths=final_cost,
-                        actual_cost_toman=img_cost_toman,delivered=True)
-                    image_pending = True
-                    raise RuntimeError(f"تصویر ارسال شد اما تسویه مالی نیازمند بررسی است؛ شناسه پیگیری #{rec_id}.")
-                image_reservation_open = False
-                record_paid_ledger(user_id,"image",image_model,img_src,final_cost,img_note,actual_provider_cost_toman=img_cost_toman)
+                if not SUBSCRIPTION_USAGE_ONLY:
+                    settled, shortfall = wallet_settle(user_id,image_reserve,final_cost,"image",
+                        f"Image settlement {image_model}; src={img_src}; {img_note}",hold_id=image_hold)
+                    if not settled:
+                        rec_id = create_billing_reconciliation(user_id,"image",image_model,image_started_at,image_usage,image_hold,image_reserve,
+                            f"image delivered; settlement deferred; shortfall={shortfall}",response_id=img_request_id,
+                            before_total=image_before_total,after_total=image_after_total,final_tenths=final_cost,
+                            actual_cost_toman=img_cost_toman,delivered=True)
+                        image_pending = True
+                        raise RuntimeError(f"تصویر ارسال شد اما تسویه مالی نیازمند بررسی است؛ شناسه پیگیری #{rec_id}.")
+                    image_reservation_open = False
+                    record_paid_ledger(user_id,"image",image_model,img_src,final_cost,img_note,actual_provider_cost_toman=img_cost_toman)
                 record_usage(user_id, "kaya", image_model, "image", image_usage if isinstance(image_usage, dict) else {}, "ok",
                              detail=f"actual_cost_source={img_src}; {img_note}",
                              actual_cost_credits=img_cost_credits, actual_cost_toman=img_cost_toman,
@@ -5255,8 +5714,10 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await status_msg.delete()
             except Exception as e:
                 if image_reservation_open and not (image_delivered and image_pending):
-                    wallet_refund(user_id,image_reserve,"image","بازپرداخت تولید تصویر ناموفق",refund_key=f"img_err:{image_hold}",hold_id=image_hold) 
+                    wallet_refund(user_id,image_reserve,"image","بازپرداخت تولید تصویر ناموفق",refund_key=f"img_err:{image_hold}",hold_id=image_hold)
                     image_reservation_open = False
+                if image_quota_reserved and not image_delivered:
+                    release_subscription_quota(user_id, "image")
                 record_usage(user_id, "kaya", image_model, "image", status="error", detail=str(e))
                 if image_delivered and not image_reservation_open:
                     logging.getLogger("drn").exception("post-delivery step failed")
@@ -5265,21 +5726,14 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return
         image_plan = current_subscription_plan(user_id)
         image_quota_reserved = False
-        if image_plan in ("go", "plus", "pro", "max"):
-            quota_ok, _, _ = reserve_subscription_quota(user_id, "image")
-            if not quota_ok:
-                limit = subscription_limits(image_plan)[1]
-                await update.message.reply_text((f"سهمیه روزانه تصویر ({limit}) تمام شده است." if lang != "en" else f"Your daily image allowance ({limit}) is exhausted."), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("مشاهده اشتراک" if lang != "en" else "Subscription", callback_data="subscriptions")]]))
-                return
-            image_quota_reserved = True
+        quota_ok, _, _ = reserve_subscription_quota(user_id, "image")
+        if not quota_ok:
+            await update.message.reply_text(("سقف اعتبار مصرفی پلن شما در بازه ۶ساعته، ۲۴ساعته یا ۳۰روزه تکمیل شده است." if lang != "en" else "Your plan's rolling usage-credit limit has been reached."), reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("مشاهده اشتراک" if lang != "en" else "Subscription", callback_data="subscriptions")]]))
+            return
+        image_quota_reserved = True
         left = free_cooldown_left(context, user_id, "image") if image_plan == "free" else 0
         if left:
             await update.message.reply_text(t(lang, "img_free_cooldown", cd=FREE_IMAGE_COOLDOWN, left=left) if lang == "en" else f"⏱ تولید تصویر رایگان هر {FREE_IMAGE_COOLDOWN} ثانیه یک بار ممکن است؛ {left} ثانیه دیگر دوباره تلاش کن.")
-            return
-        if image_plan == "free" and free_daily_left(user_id, "image") <= 0:
-            await update.message.reply_text(
-                (t(lang, "img_free_limit", lim=FREE_IMAGE_DAILY_LIMIT) if lang == "en" else f"سهمیه 📅 رایگان تصویر امروزت ({FREE_IMAGE_DAILY_LIMIT} تصویر) تمام شد و فردا ساعت ۰۰:۰۰ به وقت تهران تازه می‌شود.\nبرای ادامه می‌توانی از مدل‌های پولی تصویر استفاده کنی."),
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(t(lang, "wallet_buy_btn"), callback_data="subscriptions")]]))
             return
         context.user_data["_free_kind"] = "image"
         status_msg = await update.message.reply_text(t(lang, "img_wait_free"))
@@ -5329,8 +5783,8 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     bill_src, bill_note, actual_tenths = "", "", None
     quota_reserved = False
     active_plan = current_subscription_plan(user_id)
-    paid_max_tokens = {"go": 2048, "plus": 2048, "pro": 4096, "max": 8192}.get(active_plan) if provider == "kaya" else None
-    has_subscription = active_plan in ("go", "plus", "pro", "max")
+    paid_max_tokens = {"go": 2048, "plus": 2048, "pro": 4096}.get(active_plan) if provider == "kaya" else None
+    has_subscription = active_plan in ("go", "plus", "pro")
     is_paid_subscription = provider == "kaya" and has_subscription
     if provider == "kaya":
         if not has_subscription:
@@ -5340,16 +5794,15 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         active_model_for_gate = selected_model(user_id, provider)
         if not subscription_model_allowed(user_id, active_model_for_gate, "text"):
             await update.message.reply_text(
-                "این مدل در پلن فعلی قفل است؛ برای مدل‌های پیشرفته اشتراک Pro یا MAX لازم است."
-                if lang != "en" else "This model is locked on your current plan; Pro or MAX is required.",
+                "این مدل در پلن فعلی قفل است؛ برای مدل‌های پیشرفته اشتراک Pro لازم است."
+                if lang != "en" else "This model is locked on your current plan; Pro is required.",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("اشتراک VIP" if lang != "en" else "Subscription", callback_data="subscriptions")]]))
             return
     if has_subscription:
         quota_ok, _, _ = reserve_subscription_quota(user_id, "text")
         if not quota_ok:
-            limit = subscription_limits(active_plan)[0]
             await update.message.reply_text(
-                f"سهمیه روزانه پیام متنی ({limit}) تمام شده است." if lang != "en" else f"Your daily text allowance ({limit}) is exhausted.",
+                "سقف اعتبار مصرفی پلن شما در بازه ۶ساعته، ۲۴ساعته یا ۳۰روزه تکمیل شده است." if lang != "en" else "Your plan's rolling usage-credit limit has been reached.",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("مشاهده اشتراک" if lang != "en" else "Subscription", callback_data="subscriptions")]]))
             return
         quota_reserved = True
@@ -5358,11 +5811,14 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if left:
             await update.message.reply_text(t(lang, "txt_free_cooldown", left=left) if lang == "en" else f"⏱ برای جلوگیری از فشار روی سرویس رایگان، {left} ثانیه دیگر پیام بعدی را بفرست.")
             return
-        if free_daily_left(user_id, "text") <= 0:
+        quota_ok, _, _ = reserve_subscription_quota(user_id, "text")
+        if not quota_ok:
             await update.message.reply_text(
-                f"سهمیه رایگان امروزت ({FREE_TEXT_DAILY_LIMIT} پیام) تمام شده است." if lang != "en" else f"Your free daily allowance ({FREE_TEXT_DAILY_LIMIT} messages) is exhausted.",
+                "سقف اعتبار مصرفی پلن رایگان در بازه ۶ساعته، ۲۴ساعته یا ۳۰روزه تکمیل شده است."
+                if lang != "en" else "The Free plan rolling usage-credit limit has been reached.",
                 reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("مشاهده اشتراک" if lang != "en" else "Subscription", callback_data="subscriptions")]]))
             return
+        quota_reserved = True
         context.user_data["_free_kind"] = "text"
     history_key = provider
     history = get_history(context, user_id, history_key)
@@ -5370,16 +5826,23 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
     trim_history(history)
     context.user_data["_user_id"] = user_id
     active_plan_for_features = current_subscription_plan(user_id)
-    premium_features_allowed = active_plan_for_features in ("pro", "max")
-    thinking_active = mode == "text" and premium_features_allowed and _drn_paid_feature_state_from_user(user_id, "thinking")
-    research_active = mode == "text" and premium_features_allowed and _drn_paid_feature_state_from_user(user_id, "research")
-    research_allowed = premium_features_allowed and subscription_web_search_enabled(user_id) and PAID_WEB_SEARCH_ENABLED
-    research_active = bool(research_active and research_allowed)
-    normal_search_active = mode == "text" and not research_active and should_use_paid_web_search(prompt, context.user_data)
-    ws_active_txt = ""
-    if research_active or normal_search_active:
-        ws_active_txt = t(lang, "ws_active")
+    paid_features_allowed = active_plan_for_features in ("go", "plus", "pro")
+    thinking_active = mode == "text" and paid_features_allowed and _drn_paid_feature_state_from_user(user_id, "thinking")
+    normal_search_active = mode == "text" and should_use_paid_web_search(prompt, context.user_data)
+    ws_active_txt = t(lang, "ws_active") if normal_search_active else ""
     status_msg = await update.message.reply_text(t(lang, "preparing_reply", model=short_model_name(selected_model(user_id, provider)), ws=ws_active_txt))
+    cancel_event = STREAM_CANCEL_EVENT.get()
+    if cancel_event is not None and cancel_event.is_set():
+        if quota_reserved:
+            release_subscription_quota(user_id, "text")
+            quota_reserved = False
+        if history and history[-1].get("role") == "user":
+            history.pop()
+        try:
+            await status_msg.delete()
+        except Exception:
+            pass
+        return
     active_model = selected_model(user_id, provider)
     web_hits = []
     messages_to_send = with_system_prompt(history, lang=lang)
@@ -5390,35 +5853,68 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
             "با دقت و مرحله‌به‌مرحله مسئله را حل کن؛ فرض‌ها، محاسبات و حالت‌های مرزی را بررسی کن و تفسیرهای محتمل را مقایسه کن. پاسخ نهایی را دقیق و منظم همراه با جمع‌بندی و دلیل کوتاه ارائه بده. زنجیره فکر خصوصی را افشا نکن و فقط خلاصه استدلال قابل‌ارائه را بیان کن."
         )
         messages_to_send.insert(0, {"role": "system", "content": thinking_instruction})
-    if research_active:
-        seen_urls = set()
-        for research_query in _drn_research_queries(prompt):
-            hits = await perform_paid_web_search(research_query, max_results=4)
-            for hit in hits:
-                url = str(hit.get("url") or "").strip()
-                if url and url not in seen_urls:
-                    seen_urls.add(url)
-                    web_hits.append(hit)
-                if len(web_hits) >= 12:
-                    break
-            if len(web_hits) >= 12:
-                break
-        if web_hits:
-            messages_to_send = [messages_to_send[0], build_web_search_context_message(prompt, web_hits)] + messages_to_send[1:]
-    elif normal_search_active:
+    if normal_search_active:
         web_hits = await perform_paid_web_search(prompt)
         if web_hits:
             messages_to_send = [messages_to_send[0], build_web_search_context_message(prompt, web_hits)] + messages_to_send[1:]
     paid_lock = kaya_lock(active_model)
     paid_lock_held = False
     if is_paid_subscription:
-        await paid_lock.acquire()
+        lock_wait_started = time.perf_counter()
+        if cancel_event is None:
+            await paid_lock.acquire()
+        else:
+            lock_task = asyncio.create_task(paid_lock.acquire())
+            cancel_task = asyncio.create_task(cancel_event.wait())
+            done, _pending = await asyncio.wait(
+                {lock_task, cancel_task}, return_when=asyncio.FIRST_COMPLETED
+            )
+            if cancel_task in done and cancel_event.is_set():
+                if lock_task.done() and not lock_task.cancelled() and lock_task.result():
+                    paid_lock.release()
+                else:
+                    lock_task.cancel()
+                    await asyncio.gather(lock_task, return_exceptions=True)
+                cancel_task.cancel()
+                await asyncio.gather(cancel_task, return_exceptions=True)
+                if quota_reserved:
+                    release_subscription_quota(user_id, "text")
+                    quota_reserved = False
+                if history and history[-1].get("role") == "user":
+                    history.pop()
+                try:
+                    await status_msg.delete()
+                except Exception:
+                    pass
+                return
+            cancel_task.cancel()
+            await asyncio.gather(cancel_task, return_exceptions=True)
+            await lock_task
         paid_lock_held = True
+        PERF_LOG.info(
+            "kaya_model_lock_acquired trace=%s model=%s wait_ms=%d",
+            REQUEST_TRACE_ID.get(), active_model,
+            int((time.perf_counter() - lock_wait_started) * 1000),
+        )
     req_started = datetime.now(timezone.utc)
     pending_settle = None
     delivered = False
     try:
-        if is_paid_subscription:
+        if cancel_event is not None and cancel_event.is_set():
+            if paid_lock_held:
+                paid_lock.release()
+                paid_lock_held = False
+            if quota_reserved:
+                release_subscription_quota(user_id, "text")
+                quota_reserved = False
+            if history and history[-1].get("role") == "user":
+                history.pop()
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
+            return
+        if is_paid_subscription and not SUBSCRIPTION_USAGE_ONLY:
             reserve_candidates = [active_model] + [
                 mid for mid, _label in get_kaya_fixed_models(lang, user_id=user_id)
                 if subscription_model_allowed(user_id, mid, "text") and kaya_model_rates(mid) is not None
@@ -5426,7 +5922,11 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
             reserve_values = [wallet_text_reserve_tenths(mid, messages_to_send, paid_max_tokens or 2048)
                               for mid in dict.fromkeys(reserve_candidates)]
             reserve_tenths = max(reserve_values)
-            text_hold = wallet_reserve(user_id,reserve_tenths,"text",f"Text preauthorization {active_model} with plan-safe failover")
+            text_hold = wallet_reserve(
+                user_id, reserve_tenths, "text", f"Text preauthorization {active_model} with plan-safe failover",
+                retain_on_recovery=STREAM_DELTA_CALLBACK.get() is not None,
+                model=active_model, started_at=req_started,
+            )
             if not text_hold:
                 bal = wallet_balance(user_id)
                 raise RuntimeError(f"موجودی کیف پول کافی نیست. رزرو لازم: {reserve_tenths/10:.1f} توکن Drn؛ موجودی: {int(bal['balance_tenths'])/10:.1f}. ابتدا کیف پول را شارژ کن.")
@@ -5436,27 +5936,73 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
             nsfw_text_detected(answer or "") or kaya_output_flagged_nsfw(usage)
         ):
             raise RuntimeError("خروجی توسط فیلتر محتوای بزرگسالانه مسدود شد و ارسال نشد.")
-        history.append({"role": "assistant", "content": answer})
-        trim_history(history)
-        if is_paid_subscription:
-            actual_tenths, bill_src, bill_note = await resolve_kaya_charge(user_id, model, usage, req_started, usage.get("_response_id"))
+        if answer:
+            history.append({"role": "assistant", "content": answer})
+            trim_history(history)
+        cancelled_without_output = bool(cancel_event is not None and cancel_event.is_set() and not answer and not usage.get("_streamed"))
+        if cancelled_without_output and history and history[-1].get("role") == "user":
+            history.pop()
+        if cancelled_without_output and quota_reserved:
+            release_subscription_quota(user_id, "text")
+            quota_reserved = False
+        if is_paid_subscription and not SUBSCRIPTION_USAGE_ONLY:
+            if cancelled_without_output:
+                actual_tenths, bill_src, bill_note = None, "cancelled_no_output", "cancelled before any assistant output; provider charge not passed to user"
+            else:
+                billing_started = time.perf_counter()
+                actual_tenths, bill_src, bill_note = await resolve_kaya_charge(user_id, model, usage, req_started, usage.get("_response_id"))
+                PERF_LOG.info(
+                    "kaya_billing_resolution trace=%s model=%s elapsed_ms=%d verified=%s source=%s",
+                    REQUEST_TRACE_ID.get(), model,
+                    int((time.perf_counter() - billing_started) * 1000),
+                    actual_tenths is not None, bill_src,
+                )
             if paid_lock_held:
                 paid_lock.release(); paid_lock_held = False
-            if actual_tenths is None:
-                rec_id = create_billing_reconciliation(user_id,"text",model,req_started,usage,text_hold,reserve_tenths,
-                    "actual text cost unavailable; no estimated charge; output withheld",response_id=usage.get("_response_id"))
-                wallet_refund(user_id,reserve_tenths,"text","بازگشت رزرو؛ هزینه واقعی متن قابل تأیید نبود",refund_key=f"txt_unknown:{text_hold}",hold_id=text_hold)
+            if cancelled_without_output:
+                rec_id = create_billing_reconciliation(
+                    user_id, "text", model, req_started, usage, text_hold, reserve_tenths,
+                    "user cancelled before any assistant output; reservation refunded",
+                    response_id=usage.get("_response_id"), delivered=False,
+                )
+                wallet_refund(
+                    user_id, reserve_tenths, "text", "بازگشت رزرو؛ پاسخ پیش از اولین خروجی لغو شد",
+                    refund_key=f"txt_cancel_no_output:{text_hold}", hold_id=text_hold,
+                )
                 paid_text_reserved = False
-                text_pending = True
-                raise RuntimeError(f"هزینه واقعی این درخواست از KayaAI قابل تأیید نیست؛ پاسخ ارسال نشد و رزرو برگشت خورد. مورد تطبیق مالی #{rec_id} ثبت شد.")
-            if not wallet_can_settle(user_id,reserve_tenths,actual_tenths):
+                bill_src = "cancelled_no_output"
+                bill_note = f"billing_reconciliation={rec_id}; no assistant output delivered"
+            elif actual_tenths is None:
                 rec_id = create_billing_reconciliation(user_id,"text",model,req_started,usage,text_hold,reserve_tenths,
-                    "actual text charge exceeds reserved amount and wallet balance; output withheld",response_id=usage.get("_response_id"),final_tenths=actual_tenths)
-                wallet_refund(user_id,reserve_tenths,"text","بازگشت رزرو؛ موجودی برای هزینه واقعی کافی نبود",refund_key=f"txt_short:{text_hold}",hold_id=text_hold)
-                paid_text_reserved = False
+                    "streamed response; actual provider cost unavailable; reservation retained for reconciliation" if usage.get("_streamed") else
+                    "actual text cost unavailable; no estimated charge; output withheld",response_id=usage.get("_response_id"),
+                    delivered=bool(usage.get("_streamed")))
                 text_pending = True
-                raise RuntimeError(f"هزینه واقعی از موجودی قابل‌پرداخت بیشتر است؛ پاسخ ارسال نشد و رزرو برگشت خورد. تطبیق مالی #{rec_id} ثبت شد.")
-        record_usage(user_id, provider, model, "text", usage, "ok", detail=(f"actual_cost_source={bill_src}; {bill_note}" if is_paid_subscription else ""))
+                if usage.get("_streamed"):
+                    # Output is already visible. Keep the reservation attached to the pending
+                    # reconciliation; never guess a partial charge or release it prematurely.
+                    paid_text_reserved = False
+                    bill_src = "pending_reconciliation"
+                    bill_note = f"billing_reconciliation={rec_id}; reservation_retained"
+                else:
+                    wallet_refund(user_id,reserve_tenths,"text","بازگشت رزرو؛ هزینه واقعی متن قابل تأیید نبود",refund_key=f"txt_unknown:{text_hold}",hold_id=text_hold)
+                    paid_text_reserved = False
+                    raise RuntimeError(f"هزینه واقعی این درخواست از KayaAI قابل تأیید نیست؛ پاسخ ارسال نشد و رزرو برگشت خورد. مورد تطبیق مالی #{rec_id} ثبت شد.")
+            if not cancelled_without_output and actual_tenths is not None and not wallet_can_settle(user_id,reserve_tenths,actual_tenths):
+                rec_id = create_billing_reconciliation(user_id,"text",model,req_started,usage,text_hold,reserve_tenths,
+                    "streamed response; actual charge exceeds reservation and available balance; reservation retained" if usage.get("_streamed") else
+                    "actual text charge exceeds reserved amount and wallet balance; output withheld",response_id=usage.get("_response_id"),
+                    final_tenths=actual_tenths,delivered=bool(usage.get("_streamed")))
+                text_pending = True
+                if usage.get("_streamed"):
+                    paid_text_reserved = False
+                    bill_src = "pending_reconciliation"
+                    bill_note = f"billing_reconciliation={rec_id}; shortfall_requires_reconciliation"
+                else:
+                    wallet_refund(user_id,reserve_tenths,"text","بازگشت رزرو؛ موجودی برای هزینه واقعی کافی نبود",refund_key=f"txt_short:{text_hold}",hold_id=text_hold)
+                    paid_text_reserved = False
+                    raise RuntimeError(f"هزینه واقعی از موجودی قابل‌پرداخت بیشتر است؛ پاسخ ارسال نشد و رزرو برگشت خورد. تطبیق مالی #{rec_id} ثبت شد.")
+        record_usage(user_id, provider, model, "text", usage, "ok", detail=("subscription_included_usage" if is_paid_subscription and SUBSCRIPTION_USAGE_ONLY else (f"actual_cost_source={bill_src}; {bill_note}" if is_paid_subscription else "")))
         # Do not call the billing endpoint after every chat turn. It is checked
         # only from the status screen so a billing 401 cannot delay working chat.
         extra = ""
@@ -5473,11 +6019,21 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
         sources_html = ""
         if web_hits:
             src_lines = [b(lang, "\n\n🌐 <b>منابع جست‌وجوی وب:</b>", "\n\n🌐 <b>Web sources:</b>")]
-            for h in web_hits[:6 if research_active else 3]:
+            for h in web_hits[:3]:
                 src_lines.append(f"• <a href=\"{html_escape(h['url'])}\">{html_escape(h['title'][:80])}</a>")
             sources_html = "\n".join(src_lines)
-        await send_long_reply(update.message, answer, tail, lang=lang, tail_html=sources_html)
-        delivered = True
+        if answer:
+            await send_long_reply(update.message, answer, tail, lang=lang, tail_html=sources_html)
+            delivered = True
+        else:
+            delivered = bool(usage.get("_streamed"))
+            if quota_reserved and not delivered:
+                release_subscription_quota(user_id, "text")
+                quota_reserved = False
+            try:
+                await status_msg.delete()
+            except Exception:
+                pass
         if is_paid_subscription and paid_text_reserved:
             m_cost = re.search(r"actual_cost_toman=([0-9]+(?:\.[0-9]+)?)",str(bill_note))
             actual_cost_toman = float(m_cost.group(1)) if m_cost else None
@@ -5491,16 +6047,57 @@ async def _handle_text_impl(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 raise RuntimeError(f"پاسخ ارسال شد اما تسویه کیف پول نیازمند بررسی است؛ شناسه پیگیری #{rec_id}.")
             paid_text_reserved = False
             record_paid_ledger(user_id,"text",model,bill_src,actual_tenths,bill_note,actual_provider_cost_toman=actual_cost_toman)
-        save_history(user_id, history_key, prompt, answer)
+        if answer:
+            save_history(user_id, history_key, prompt, answer)
         try:
             await status_msg.delete()
         except Exception:
             pass
-        if context.user_data.get("_free_kind") == "text":
+        if answer and context.user_data.get("_free_kind") == "text":
             free_usage_add(user_id, "text")
     except Exception as e:
-        if quota_reserved:
+        cancel_event = STREAM_CANCEL_EVENT.get()
+        if is_paid_subscription and paid_text_reserved and (
+            (cancel_event is not None and cancel_event.is_set()) or STREAM_DELTA_CALLBACK.get() is not None
+        ):
+            stream_usage = locals().get("usage", {}) or {}
+            try:
+                partial_tenths, partial_source, partial_note = await resolve_kaya_charge(
+                    user_id, active_model, stream_usage, req_started, stream_usage.get("_response_id")
+                )
+            except Exception:
+                partial_tenths, partial_source, partial_note = None, "none", "partial_cancel_usage_lookup_failed"
+            if partial_tenths is not None and wallet_can_settle(user_id, reserve_tenths, partial_tenths):
+                settled, _shortfall = wallet_settle(
+                    user_id, reserve_tenths, partial_tenths, "text",
+                    f"Cancelled text settlement {active_model}; src={partial_source}; {partial_note}",
+                    hold_id=text_hold,
+                )
+                if settled:
+                    cost_match = re.search(r"actual_cost_toman=([0-9]+(?:\.[0-9]+)?)", str(partial_note))
+                    record_paid_ledger(
+                        user_id, "text", active_model, partial_source, partial_tenths, partial_note,
+                        actual_provider_cost_toman=float(cost_match.group(1)) if cost_match else None,
+                    )
+                    paid_text_reserved = False
+            if partial_tenths is None or paid_text_reserved:
+                partial_cost_match = re.search(
+                    r"actual_cost_toman=([0-9]+(?:\.[0-9]+)?)", str(partial_note)
+                )
+                rec_id = create_billing_reconciliation(
+                    user_id, "text", active_model, req_started, stream_usage, text_hold,
+                    reserve_tenths, "stream request interrupted; actual provider usage pending",
+                    response_id=stream_usage.get("_response_id"), final_tenths=partial_tenths,
+                    actual_cost_toman=float(partial_cost_match.group(1)) if partial_cost_match else None,
+                )
+                text_pending = True
+                paid_text_reserved = False
+                PERF_LOG.warning("cancelled_request_billing_pending trace=%s reconciliation=%s",
+                                 REQUEST_TRACE_ID.get(), rec_id)
+        streamed_visible = bool(stream_usage.get("_streamed")) if isinstance(stream_usage, dict) else False
+        if quota_reserved and not delivered and not streamed_visible:
             release_subscription_quota(user_id, "text")
+            quota_reserved = False
         if paid_text_reserved and not (delivered and text_pending):
             wallet_refund(user_id, reserve_tenths, "text", "بازپرداخت پیام متنی ناموفق KayaAI", refund_key=f"txt_err:{text_hold}", hold_id=text_hold)
             paid_text_reserved = False
@@ -5555,7 +6152,7 @@ async def _handle_photo_analysis_impl(update: Update, context: ContextTypes.DEFA
 
     plan = current_subscription_plan(uid)
     model = selected_model(uid, provider)
-    is_paid_subscription = provider == "kaya" and plan in ("go", "plus", "pro", "max")
+    is_paid_subscription = provider == "kaya" and plan in ("go", "plus", "pro")
     if provider == "kaya":
         if not is_paid_subscription:
             await _reply_paid_locked(message, "Text Chat" if lang == "en" else "گفت‌وگوی متنی", 0, 0, edit=False, lang=lang)
@@ -5597,25 +6194,17 @@ async def _handle_photo_analysis_impl(update: Update, context: ContextTypes.DEFA
                 f"⏱ برای ارسال پیام بعدی {left} ثانیه صبر کن." if lang != "en" else f"⏱ Please wait {left} seconds before the next request."
             )
             return
-        if free_daily_left(uid, "image_analysis") <= 0:
-            await message.reply_text(
-                f"سهمیه روزانه تحلیل تصویر ({FREE_IMAGE_DAILY_LIMIT}) تمام شده است."
-                if lang != "en" else
-                f"Your daily image-analysis allowance ({FREE_IMAGE_DAILY_LIMIT}) is exhausted."
-            )
-            return
 
     quota_reserved = False
-    if not is_free:
-        quota_ok, limit, remaining = reserve_subscription_quota(uid, "image_analysis")
-        if not quota_ok:
-            await message.reply_text(
-                f"سهمیه روزانه تحلیل تصویر پلن شما ({limit}) تمام شده است."
-                if lang != "en" else
-                f"Your plan's daily image-analysis allowance ({limit}) is exhausted."
-            )
-            return
-        quota_reserved = True
+    quota_ok, _, _ = reserve_subscription_quota(uid, "image_analysis")
+    if not quota_ok:
+        await message.reply_text(
+            "سقف اعتبار مصرفی پلن شما در بازه ۶ساعته، ۲۴ساعته یا ۳۰روزه تکمیل شده است."
+            if lang != "en" else
+            "Your plan's rolling usage-credit limit has been reached."
+        )
+        return
+    quota_reserved = True
 
     wallet_hold = None
     wallet_reserved = 0
@@ -5648,7 +6237,7 @@ async def _handle_photo_analysis_impl(update: Update, context: ContextTypes.DEFA
             {"type": "image_url", "image_url": {"url": image_url}},
         ]
         request_messages = with_system_prompt(history + [{"role": "user", "content": user_content}], lang=lang)
-        output_cap = {"go": 2048, "plus": 2048, "pro": 4096, "max": 8192}.get(plan, 2048)
+        output_cap = {"go": 2048, "plus": 2048, "pro": 4096}.get(plan, 2048)
         status_msg = await message.reply_text(
             (f"در حال تحلیل تصویر با مدل {short_model_name(model)}…" if lang != "en" else f"Analyzing image with {short_model_name(model)}…")
         )
@@ -5657,25 +6246,26 @@ async def _handle_photo_analysis_impl(update: Update, context: ContextTypes.DEFA
             paid_lock = kaya_lock(model)
             await paid_lock.acquire()
             paid_lock_held = True
-            # Use a conservative token ceiling for one image; never estimate final billing.
-            vision_candidates = [mid for mid, _label in get_kaya_fixed_models(get_user_lang(uid), user_id=uid)
-                                 if subscription_model_allowed(uid, mid, "text") and kaya_model_rates(mid) is not None]
-            vision_candidates = list(dict.fromkeys([model] + vision_candidates))
-            reserve_costs = []
-            for candidate in vision_candidates:
-                rates = kaya_model_rates(candidate)
-                if rates is None:
-                    continue
-                candidate_cost = (8192 * float(rates[0]) + output_cap * float(rates[1])) / 1_000_000.0
-                if math.isfinite(candidate_cost) and candidate_cost > 0:
-                    reserve_costs.append(candidate_cost)
-            if not reserve_costs:
-                raise RuntimeError("تعرفه معتبر برای مدل‌های مجاز تحلیل تصویر همگام‌سازی نشده است؛ درخواست اجرا نشد.")
-            wallet_reserved = toman_to_wallet_tenths(apply_profit(max(reserve_costs)))
-            wallet_hold = wallet_reserve(uid, wallet_reserved, "text", f"Vision preauthorization {model}")
-            if not wallet_hold:
-                bal = wallet_balance(uid)
-                raise RuntimeError(f"موجودی کیف پول کافی نیست. رزرو لازم: {wallet_reserved/10:.1f} توکن Drn؛ موجودی: {int(bal['balance_tenths'])/10:.1f}.")
+            if not SUBSCRIPTION_USAGE_ONLY:
+                # Reserve only when legacy wallet billing is explicitly enabled.
+                vision_candidates = [mid for mid, _label in get_kaya_fixed_models(get_user_lang(uid), user_id=uid)
+                                     if subscription_model_allowed(uid, mid, "text") and kaya_model_rates(mid) is not None]
+                vision_candidates = list(dict.fromkeys([model] + vision_candidates))
+                reserve_costs = []
+                for candidate in vision_candidates:
+                    rates = kaya_model_rates(candidate)
+                    if rates is None:
+                        continue
+                    candidate_cost = (8192 * float(rates[0]) + output_cap * float(rates[1])) / 1_000_000.0
+                    if math.isfinite(candidate_cost) and candidate_cost > 0:
+                        reserve_costs.append(candidate_cost)
+                if not reserve_costs:
+                    raise RuntimeError("تعرفه معتبر برای مدل‌های مجاز تحلیل تصویر همگام‌سازی نشده است؛ درخواست اجرا نشد.")
+                wallet_reserved = toman_to_wallet_tenths(apply_profit(max(reserve_costs)))
+                wallet_hold = wallet_reserve(uid, wallet_reserved, "text", f"Vision preauthorization {model}")
+                if not wallet_hold:
+                    bal = wallet_balance(uid)
+                    raise RuntimeError(f"موجودی کیف پول کافی نیست. رزرو لازم: {wallet_reserved/10:.1f} توکن Drn؛ موجودی: {int(bal['balance_tenths'])/10:.1f}.")
 
         answer, usage, returned_model, response_headers, provider = await chat_with_failover(
             provider, request_messages, model, uid,
@@ -5689,7 +6279,7 @@ async def _handle_photo_analysis_impl(update: Update, context: ContextTypes.DEFA
 
         bill_src = bill_note = ""
         actual_tenths = None
-        if is_paid_subscription:
+        if is_paid_subscription and not SUBSCRIPTION_USAGE_ONLY:
             actual_tenths, bill_src, bill_note = await resolve_kaya_charge(
                 uid, returned_model, usage, req_started, usage.get("_response_id")
             )
@@ -5716,7 +6306,7 @@ async def _handle_photo_analysis_impl(update: Update, context: ContextTypes.DEFA
 
         await send_long_reply(message, answer, lang=lang)
         delivered = True
-        if is_paid_subscription:
+        if is_paid_subscription and not SUBSCRIPTION_USAGE_ONLY:
             actual_cost_match = re.search(r"actual_cost_toman=([0-9]+(?:\.[0-9]+)?)", str(bill_note))
             actual_cost_toman = float(actual_cost_match.group(1)) if actual_cost_match else None
             settled, shortfall = wallet_settle(
@@ -5738,7 +6328,7 @@ async def _handle_photo_analysis_impl(update: Update, context: ContextTypes.DEFA
 
         record_usage(
             uid, provider, returned_model, "text", usage, "ok",
-            detail=("image_analysis; " + (f"actual_cost_source={bill_src}; {bill_note}" if is_paid_subscription else "independent_image_analysis_quota")),
+            detail=("image_analysis; subscription_included_usage" if is_paid_subscription and SUBSCRIPTION_USAGE_ONLY else ("image_analysis; " + (f"actual_cost_source={bill_src}; {bill_note}" if is_paid_subscription else "independent_image_analysis_quota"))),
         )
         history.append({"role": "user", "content": f"[تصویر ارسالی] {prompt}"})
         history.append({"role": "assistant", "content": answer})
@@ -5857,7 +6447,7 @@ async def billing_reconcile_command(update: Update, context: ContextTypes.DEFAUL
         await update.effective_message.reply_text(f"هزینه واقعی هنوز قابل تأیید نیست. مورد #{rid} باز ماند. هیچ مبلغ تخمینی ثبت نشد."); return
     # Requests withheld because their cost was unknown are refunded, never charged after failed delivery.
     if row['hold_id'] is not None:
-        wallet_refund(row['user_id'],row['reserved_tenths'],row['kind'],f"بازگشت رزرو پس از تطبیق مالی #{rid}",refund_key=f"reconcile_refund:{rid}",hold_id=row['hold_id'])
+        wallet_refund(row['user_id'],row['reserved_tenths'],row['kind'],f"بازگشت رزرو پس از تطبیق مالی #{rid}",refund_key=f"reconcile_refund:{rid}",hold_id=row['hold_id'],resolve_reconciliation=False)
     with db() as c:
         c.execute("UPDATE billing_reconciliations SET status='resolved',final_tenths=?,actual_cost_toman=?,detail=?,resolved_at=? WHERE id=? AND status='pending'",
                   (int(cost),actual_cost,(str(source)+"; "+str(note))[:1000],datetime.now(timezone.utc).isoformat(),rid))
@@ -5877,18 +6467,15 @@ def release_horde_job(job_id):
         c.execute("UPDATE horde_jobs SET status='pending' WHERE job_id=? AND status='delivering'", (job_id,))
 
 def fail_horde_job(job, detail):
-    """Finalize a failed job and release only the quota reserved for that job."""
-    if not finish_horde_job(job["job_id"], "error", detail):
-        return False
+    """Close a failed job and give today's free quota back."""
+    finish_horde_job(job["job_id"], "error", detail)
     created = datetime.fromisoformat(job["created_at"]) + timedelta(hours=3, minutes=30)
     with db() as c:
+        # Refund the quota against the same Tehran calendar day on which
+        # the image request was created. Do not compare it with today's date:
+        # delayed failures must still refund the original reservation.
         c.execute("UPDATE free_usage SET count=MAX(0,count-1) WHERE user_id=? AND day=? AND kind='image'",
                   (job["user_id"], str(created.date())))
-    plan = str(job["quota_plan"] or "") if "quota_plan" in job.keys() else ""
-    reservation_day = job["quota_day"] if "quota_day" in job.keys() else None
-    if plan in ("go", "plus", "pro", "max"):
-        release_subscription_quota(int(job["user_id"]), "image", reservation_day)
-    return True
 
 async def deliver_horde_jobs(app):
     with db() as c:
@@ -6045,17 +6632,6 @@ def admin_session_start(user_id: int):
 def init_admin_db():
     with db() as c:
         c.execute("""
-        CREATE TABLE IF NOT EXISTS admin_audit_log (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            admin_id INTEGER NOT NULL,
-            action TEXT NOT NULL,
-            target_user_id INTEGER,
-            details TEXT NOT NULL DEFAULT '',
-            created_at TEXT NOT NULL
-        )
-        """)
-        c.execute("CREATE INDEX IF NOT EXISTS idx_admin_audit_created ON admin_audit_log(id DESC)")
-        c.execute("""
         CREATE TABLE IF NOT EXISTS chat_history (
             id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
             provider TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, ts REAL NOT NULL
@@ -6149,175 +6725,16 @@ ADMIN_COMMANDS_HELP = [
 ]
 
 def admin_panel_keyboard(lang="fa"):
-    """Compact admin home with four clear bilingual sections."""
-    is_en = lang == "en"
-    labels = (("👥 Users", "💳 Finance", "🧠 AI & pricing", "🔐 Security & system")
-              if is_en else ("👥 کاربران", "💳 مالی", "🧠 هوش مصنوعی و تعرفه", "🔐 امنیت و سیستم"))
+    is_en = (lang == "en")
     return InlineKeyboardMarkup([
-        [InlineKeyboardButton(labels[0], callback_data="admin:section:users"),
-         InlineKeyboardButton(labels[1], callback_data="admin:section:finance")],
-        [InlineKeyboardButton(labels[2], callback_data="admin:section:ai"),
-         InlineKeyboardButton(labels[3], callback_data="admin:section:system")],
-        [InlineKeyboardButton("🌐 فارسی / English", callback_data="admin:lang:toggle"),
-         InlineKeyboardButton("🔄 " + ("Refresh" if is_en else "به‌روزرسانی"), callback_data="admin:refresh")],
+        [InlineKeyboardButton("📖 Admin Commands Guide" if is_en else "راهنمای 📖 کامل دستورات مدیریت", callback_data="admin:help")],
+        [InlineKeyboardButton("🔄 Refresh Stats" if is_en else "تازه‌سازی 🔄 آمار", callback_data="admin:refresh")],
+        [InlineKeyboardButton("💾 Backup" if is_en else "بک‌آپ 💾 فوری", callback_data="admin:backup")],
+        [InlineKeyboardButton("🩺 Health" if is_en else "سلامت 🩺 سیستم", callback_data="admin:health"),
+         InlineKeyboardButton("💱 Sync Prices" if is_en else "همگام‌سازی 💱 قیمت", callback_data="admin:syncprices")],
+        [InlineKeyboardButton("👑 Manage Subscriptions" if is_en else "مدیریت اشتراک کاربران 👑", callback_data="admin:subs:page:0")],
         [InlineKeyboardButton(t(lang, "main_menu_btn"), callback_data="home")],
     ])
-
-
-def _admin_section_view(section, lang="fa"):
-    """Bilingual submenu; every action is routed to an existing handler."""
-    en = lang == "en"
-    back = InlineKeyboardButton("⬅️ Dashboard" if en else "⬅️ داشبورد", callback_data="admin:refresh")
-    sections = {
-        "users": ("👥 <b>Users</b>\nSearch, inspect profiles and manage app access." if en else "👥 <b>کاربران</b>\nجست‌وجو، پروفایل، کیف پول و دسترسی اپ کاربران.",
-                   [("🔎 Search user" if en else "🔎 جست‌وجوی کاربر", "admin:users:search"),
-                    ("📋 User directory" if en else "📋 فهرست کاربران", "admin:users:page:0")]),
-        "finance": ("💳 <b>Finance</b>\nPayments, subscriptions, ledger and admin activity." if en else "💳 <b>امور مالی</b>\nپرداخت‌ها، اشتراک‌ها، دفتر مالی و فعالیت مدیر.",
-                     [("📊 Finance overview" if en else "📊 گزارش مالی", "admin:finance"),
-                      ("🧾 Payment history" if en else "🧾 تاریخچه پرداخت", "admin:payments:page:0"),
-                      ("👑 Subscriptions" if en else "👑 مدیریت اشتراک‌ها", "admin:subs:page:0"),
-                      ("📋 Admin activity" if en else "📋 فعالیت مدیر", "admin:audit:page:0")]),
-        "ai": ("🧠 <b>AI & pricing</b>\nModel status, provider usage and price sync." if en else "🧠 <b>هوش مصنوعی و تعرفه</b>\nوضعیت مدل‌ها، مصرف سرویس‌دهنده و همگام‌سازی قیمت.",
-                [("🧠 Models & pricing" if en else "🧠 مدل‌ها و تعرفه‌ها", "admin:models"),
-                 ("💱 Sync prices" if en else "💱 همگام‌سازی قیمت‌ها", "admin:syncprices")]),
-        "system": ("🔐 <b>Security & system</b>\nApp sessions, health, backups and guide." if en else "🔐 <b>امنیت و سیستم</b>\nنشست‌های اپ، سلامت سرویس، پشتیبان‌گیری و راهنما.",
-                    [("🔐 App security" if en else "🔐 امنیت اپ و نشست‌ها", "admin:security"),
-                     ("🩺 System health" if en else "🩺 سلامت سیستم", "admin:health"),
-                     ("💾 Create backup" if en else "💾 تهیه نسخه پشتیبان", "admin:backup"),
-                     ("📖 Admin guide" if en else "📖 راهنمای مدیریت", "admin:help")]),
-    }
-    if section not in sections:
-        raise ValueError("Unknown admin section")
-    title, items = sections[section]
-    rows = [[InlineKeyboardButton(label, callback_data=callback)] for label, callback in items]
-    rows.append([back])
-    return title, InlineKeyboardMarkup(rows)
-
-def _admin_audit(admin_id, action, target_user_id=None, details=""):
-    with db() as c:
-        c.execute("INSERT INTO admin_audit_log(admin_id,action,target_user_id,details,created_at) VALUES(?,?,?,?,?)",
-                  (int(admin_id), str(action)[:80], int(target_user_id) if target_user_id is not None else None,
-                   str(details)[:500], datetime.now(timezone.utc).isoformat()))
-
-
-def _admin_users_page(page=0, lang="fa"):
-    page=max(0,int(page)); size=8; offset=page*size
-    with db() as c:
-        total=c.execute("SELECT COUNT(*) FROM bot_users").fetchone()[0]
-        rows=c.execute("""SELECT u.user_id,u.username,u.first_name,s.plan
-            FROM bot_users u LEFT JOIN subscriptions s ON s.user_id=u.user_id AND s.expires_at>?
-            ORDER BY u.last_seen DESC LIMIT ? OFFSET ?""",
-            (datetime.now(timezone.utc).isoformat(),size,offset)).fetchall()
-    buttons=[]
-    for r in rows:
-        label=(r["first_name"] or r["username"] or str(r["user_id"]))[:20]
-        buttons.append([InlineKeyboardButton(f"{label} · {(r['plan'] or 'FREE').upper()} · {r['user_id']}", callback_data=f"admin:user:{r['user_id']}")])
-    nav=[]
-    if page: nav.append(InlineKeyboardButton("⬅️ قبلی" if lang!="en" else "⬅️ Previous",callback_data=f"admin:users:page:{page-1}"))
-    if offset+size<total: nav.append(InlineKeyboardButton("بعدی ➡️" if lang!="en" else "Next ➡️",callback_data=f"admin:users:page:{page+1}"))
-    if nav: buttons.append(nav)
-    buttons.append([InlineKeyboardButton("🔎 جست‌وجوی کاربر" if lang!="en" else "🔎 Search user",callback_data="admin:users:search")])
-    buttons.append([InlineKeyboardButton("↩️ پنل مدیریت" if lang!="en" else "↩️ Admin panel",callback_data="admin:refresh")])
-    title=(f"👥 <b>Users</b> · {total}\nPage {page+1}" if lang=="en" else f"👥 <b>مدیریت کاربران</b> · {total} کاربر\nصفحه {page+1}")
-    return title,InlineKeyboardMarkup(buttons)
-
-
-def _admin_user_detail(user_id, lang="fa"):
-    uid=int(user_id)
-    with db() as c:
-        u=c.execute("SELECT user_id,username,first_name,first_seen,last_seen FROM bot_users WHERE user_id=?",(uid,)).fetchone()
-        w=c.execute("SELECT balance_tenths,purchased_tenths,spent_tenths FROM wallets WHERE user_id=?",(uid,)).fetchone()
-        sub=c.execute("SELECT plan,expires_at FROM subscriptions WHERE user_id=?",(uid,)).fetchone()
-        sessions=c.execute("SELECT COUNT(*) FROM app_sessions WHERE user_id=?",(uid,)).fetchone()[0]
-        usage=c.execute("SELECT COUNT(*),SUM(CASE WHEN status='ok' THEN 1 ELSE 0 END) FROM usage WHERE user_id=?",(uid,)).fetchone()
-        tx=c.execute("SELECT delta_tenths,kind,description,created_at FROM wallet_transactions WHERE user_id=? ORDER BY id DESC LIMIT 5",(uid,)).fetchall()
-    if not u: return None,None
-    balance=float(w["balance_tenths"])/10 if w else 0.0
-    plan=(sub["plan"].upper() if sub else "FREE")
-    expiry=(sub["expires_at"][:10] if sub else "—")
-    title=(f"👤 <b>User profile</b>\nID: <code>{uid}</code>\nName: {html_escape(u['first_name'] or '—')}\nUsername: {html_escape('@'+u['username'] if u['username'] else '—')}\nPlan: <b>{plan}</b> · {html_escape(expiry)}\nWallet: <b>{balance:,.1f} Drn</b>\nPurchased: {float(w['purchased_tenths'])/10 if w else 0:.1f} · Spent: {float(w['spent_tenths'])/10 if w else 0:.1f}\nApp sessions: {sessions}\nRequests: {usage[0] or 0} · Successful: {usage[1] or 0}" if lang=="en" else f"👤 <b>پروفایل کاربر</b>\nشناسه: <code>{uid}</code>\nنام: {html_escape(u['first_name'] or '—')}\nنام کاربری: {html_escape('@'+u['username'] if u['username'] else '—')}\nاشتراک: <b>{plan}</b> · {html_escape(expiry)}\nکیف پول: <b>{balance:,.1f} توکن Drn</b>\nخریداری‌شده: {float(w['purchased_tenths'])/10 if w else 0:.1f} · مصرف‌شده: {float(w['spent_tenths'])/10 if w else 0:.1f}\nنشست‌های اپ: {sessions}\nدرخواست‌ها: {usage[0] or 0} · موفق: {usage[1] or 0}")
-    if tx:
-        title += "\n\n" + ("Recent wallet transactions:" if lang=="en" else "تراکنش‌های اخیر کیف پول:")
-        for item in tx:
-            title += f"\n• {float(item['delta_tenths'])/10:+.1f} · {html_escape(item['kind'])} · {html_escape((item['description'] or '')[:55])}"
-    buttons=[
-        [InlineKeyboardButton("➕/➖ Wallet adjustment" if lang=="en" else "➕/➖ اصلاح کیف پول",callback_data=f"admin:wallet:adjust:{uid}")],
-        [InlineKeyboardButton("🔐 Revoke app sessions" if lang=="en" else "🔐 ابطال نشست‌های اپ",callback_data=f"admin:sessions:revoke:{uid}")],
-        [InlineKeyboardButton("👑 Subscription" if lang=="en" else "👑 مدیریت اشتراک",callback_data=f"admin:subuser:{uid}")],
-        [InlineKeyboardButton("↩️ Users" if lang=="en" else "↩️ فهرست کاربران",callback_data="admin:users:page:0")],
-    ]
-    return title,InlineKeyboardMarkup(buttons)
-
-
-def _admin_finance_report(lang="fa"):
-    with db() as c:
-        w=c.execute("SELECT COUNT(*),COALESCE(SUM(balance_tenths),0),COALESCE(SUM(purchased_tenths),0),COALESCE(SUM(spent_tenths),0) FROM wallets").fetchone()
-        p=c.execute("SELECT status,COUNT(*),COALESCE(SUM(amount_rial),0) FROM payment_requests GROUP BY status").fetchall()
-        ledger=c.execute("SELECT COUNT(*),COALESCE(SUM(sale_tenths),0),COALESCE(SUM(profit_tenths),0),COALESCE(SUM(provider_cost_toman),0) FROM paid_ledger").fetchone()
-        pending=c.execute("SELECT COUNT(*) FROM billing_reconciliations WHERE status='pending'").fetchone()[0]
-    lines=["💳 <b>Finance overview</b>" if lang=="en" else "💳 <b>گزارش مالی</b>",
-           f"Wallets: {w[0]} · Balance: {float(w[1])/10:,.1f} Drn" if lang=="en" else f"کیف پول‌ها: {w[0]} · مجموع موجودی: {float(w[1])/10:,.1f} توکن",
-           f"Purchased: {float(w[2])/10:,.1f} · Spent: {float(w[3])/10:,.1f} Drn" if lang=="en" else f"خرید: {float(w[2])/10:,.1f} · مصرف: {float(w[3])/10:,.1f} توکن",
-           f"Ledger rows: {ledger[0]} · Sales: {float(ledger[1])/10:,.1f} · Profit: {float(ledger[2])/10:,.1f} · Provider cost: {float(ledger[3]):,.0f} Toman" if lang=="en" else f"دفتر مصرف: {ledger[0]} ردیف · فروش: {float(ledger[1])/10:,.1f} · سود: {float(ledger[2])/10:,.1f} · هزینه سرویس‌دهنده: {float(ledger[3]):,.0f} تومان",
-           f"Pending billing reconciliation: {pending}" if lang=="en" else f"موارد تطبیق مالی باز: {pending}"]
-    for status,count,amount in p:
-        lines.append(f"• {html_escape(status)}: {count} · {int(amount):,} Rial")
-    return "\n".join(lines)
-
-
-def _admin_payments_page(page=0,lang="fa"):
-    page=max(0,int(page)); size=8; offset=page*size
-    with db() as c:
-        total=c.execute("SELECT COUNT(*) FROM payment_requests").fetchone()[0]
-        rows=c.execute("SELECT id,user_id,amount_rial,tokens,status,created_at,COALESCE(plan,'') AS plan FROM payment_requests ORDER BY id DESC LIMIT ? OFFSET ?",(size,offset)).fetchall()
-    lines=["🧾 <b>Payments</b>" if lang=="en" else "🧾 <b>پرداخت‌ها</b>"]
-    for r in rows:
-        lines.append(f"#{r['id']} · user <code>{r['user_id']}</code> · {int(r['amount_rial']):,} Rial · {html_escape(r['status'])} · {html_escape(r['plan'] or (str(r['tokens'])+' tokens'))}")
-    buttons=[]; nav=[]
-    if page: nav.append(InlineKeyboardButton("⬅️",callback_data=f"admin:payments:page:{page-1}"))
-    if offset+size<total: nav.append(InlineKeyboardButton("➡️",callback_data=f"admin:payments:page:{page+1}"))
-    if nav: buttons.append(nav)
-    buttons.append([InlineKeyboardButton("↩️ پنل مدیریت" if lang!="en" else "↩️ Admin panel",callback_data="admin:refresh")])
-    return "\n\n".join(lines)+f"\n\n{total} records · page {page+1}",InlineKeyboardMarkup(buttons)
-
-
-def _admin_models_report(lang="fa"):
-    with db() as c:
-        tx=c.execute("SELECT COUNT(*),MAX(synced_at) FROM kaya_model_rates").fetchone()
-        im=c.execute("SELECT COUNT(*),MAX(synced_at) FROM kaya_image_model_rates WHERE unit_price_toman>0 OR unit_price_credits>0").fetchone()
-        ps=c.execute("SELECT status,synced_at,model_count,detail FROM kaya_price_sync WHERE id=1").fetchone()
-        fx=c.execute("SELECT toman_per_credit,status,synced_at FROM kaya_credit_fx WHERE id=1").fetchone()
-        providers=c.execute("SELECT provider,COUNT(*) FROM usage GROUP BY provider ORDER BY COUNT(*) DESC").fetchall()
-    lines=["🧠 <b>Models & pricing</b>" if lang=="en" else "🧠 <b>مدل‌ها و تعرفه‌ها</b>",
-           f"Text priced: {tx[0]} · Image priced: {im[0]}" if lang=="en" else f"مدل متنی قیمت‌دار: {tx[0]} · مدل تصویری قیمت‌دار: {im[0]}",
-           f"Catalog sync: {html_escape(ps['status'] if ps else 'never')} · {html_escape(ps['synced_at'] if ps else '—')}" if lang=="en" else f"وضعیت همگام‌سازی: {html_escape(ps['status'] if ps else 'هرگز')} · {html_escape(ps['synced_at'] if ps else '—')}",
-           f"Credit FX: {float(fx['toman_per_credit']):,.2f} Toman ({html_escape(fx['status'])})" if fx else "Credit FX: unavailable"]
-    lines.append("Providers by usage:" if lang=="en" else "سرویس‌دهنده‌ها بر اساس مصرف:")
-    lines.extend(f"• {html_escape(str(p[0]))}: {p[1]}" for p in providers)
-    return "\n".join(lines)
-
-
-def _admin_security_report(lang="fa"):
-    with db() as c:
-        active=c.execute("SELECT COUNT(*) FROM app_sessions").fetchone()[0]
-        paired=c.execute("SELECT COUNT(*) FROM app_pair_codes WHERE expires_at>?",(datetime.now(timezone.utc).isoformat(),)).fetchone()[0]
-        attempts=c.execute("SELECT COUNT(*) FROM app_pair_attempts WHERE blocked_until>?",(datetime.now(timezone.utc).isoformat(),)).fetchone()[0] if c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='app_pair_attempts'").fetchone() else 0
-    return (f"🔐 <b>App security</b>\nActive app sessions: {active}\nUnexpired pairing codes: {paired}\nBlocked pairing IP windows: {attempts}" if lang=="en" else f"🔐 <b>امنیت اپ</b>\nنشست‌های فعال اپ: {active}\nکدهای ورود معتبر: {paired}\nمحدودیت‌های فعال تلاش ورود: {attempts}")
-
-
-def _admin_audit_page(page=0,lang="fa"):
-    page=max(0,int(page)); size=8
-    with db() as c:
-        rows=c.execute("SELECT admin_id,action,target_user_id,details,created_at FROM admin_audit_log ORDER BY id DESC LIMIT ? OFFSET ?",(size,page*size)).fetchall()
-        total=c.execute("SELECT COUNT(*) FROM admin_audit_log").fetchone()[0]
-    lines=["📋 <b>Admin audit log</b>" if lang=="en" else "📋 <b>گزارش فعالیت مدیر</b>"]
-    for r in rows: lines.append(f"• {html_escape(r['created_at'][:19])} · {html_escape(r['action'])} · user={r['target_user_id'] or '—'} · {html_escape(r['details'][:90])}")
-    buttons=[]; nav=[]
-    if page: nav.append(InlineKeyboardButton("⬅️",callback_data=f"admin:audit:page:{page-1}"))
-    if (page+1)*size<total: nav.append(InlineKeyboardButton("➡️",callback_data=f"admin:audit:page:{page+1}"))
-    if nav: buttons.append(nav)
-    buttons.append([InlineKeyboardButton("↩️ پنل مدیریت" if lang!="en" else "↩️ Admin panel",callback_data="admin:refresh")])
-    return "\n\n".join(lines),InlineKeyboardMarkup(buttons)
 
 
 def _admin_subscription_list(page=0, lang="fa"):
@@ -6329,7 +6746,7 @@ def _admin_subscription_list(page=0, lang="fa"):
             ORDER BY u.last_seen DESC LIMIT ? OFFSET ?""",(datetime.now(timezone.utc).isoformat(),size,offset)).fetchall()
     buttons=[]
     for r in rows:
-        plan=(r["plan"] or "free").upper(); name=(r["first_name"] or r["username"] or str(r["user_id"]))[:22]
+        plan=normalize_subscription_plan(r["plan"]).upper(); name=(r["first_name"] or r["username"] or str(r["user_id"]))[:22]
         buttons.append([InlineKeyboardButton(f"{name} · {plan} · {r['user_id']}",callback_data=f"admin:subuser:{r['user_id']}")])
     nav=[]
     if page: nav.append(InlineKeyboardButton("⬅️ قبلی" if lang!="en" else "⬅️ Previous",callback_data=f"admin:subs:page:{page-1}"))
@@ -6366,8 +6783,8 @@ def _admin_subscription_user(user_id, lang="fa"):
         except Exception:
             active = False
 
-    plan = sub["plan"] if active else "free"
-    expiry = sub["expires_at"][:19].replace("T", " ") if active else "—"
+    plan = normalize_subscription_plan(str(sub["plan"])) if active else "free"
+    expiry = sub["expires_at"][:19].replace("T", " ") if active and plan != "free" else "—"
     name = html_escape(u["first_name"] or "—")
     username = html_escape("@" + u["username"] if u["username"] else "—")
 
@@ -6386,12 +6803,8 @@ def _admin_subscription_user(user_id, lang="fa"):
                 InlineKeyboardButton("⭐ Plus · 30 days",
                     callback_data=f"admin:subset:{user_id}:plus:30")
             ],
-            [
-                InlineKeyboardButton("👑 Pro · 30 days",
-                    callback_data=f"admin:subset:{user_id}:pro:30"),
-                InlineKeyboardButton("🚀 MAX · 30 days",
-                    callback_data=f"admin:subset:{user_id}:max:30")
-            ],
+            [InlineKeyboardButton("👑 Pro · 30 days",
+                callback_data=f"admin:subset:{user_id}:pro:30")],
             [InlineKeyboardButton("⬇️ Revoke upgrade / Free",
                 callback_data=f"admin:subremove:{user_id}")],
             [InlineKeyboardButton("❌ Cancel subscription",
@@ -6414,12 +6827,8 @@ def _admin_subscription_user(user_id, lang="fa"):
                 InlineKeyboardButton("⭐ Plus · ۳۰ روز",
                     callback_data=f"admin:subset:{user_id}:plus:30")
             ],
-            [
-                InlineKeyboardButton("👑 Pro · ۳۰ روز",
-                    callback_data=f"admin:subset:{user_id}:pro:30"),
-                InlineKeyboardButton("🚀 MAX · ۳۰ روز",
-                    callback_data=f"admin:subset:{user_id}:max:30")
-            ],
+            [InlineKeyboardButton("👑 Pro · ۳۰ روز",
+                callback_data=f"admin:subset:{user_id}:pro:30")],
             [InlineKeyboardButton("⬇️ حذف ارتقا و بازگشت به Free",
                 callback_data=f"admin:subremove:{user_id}")],
             [InlineKeyboardButton("❌ لغو کامل اشتراک",
@@ -6469,10 +6878,10 @@ async def _admin_apply_subscription_change(q, context, action, user_id, plan=Non
         except Exception:
             active = False
 
-    old_plan = sub["plan"] if sub and active else "free"
+    old_plan = normalize_subscription_plan(sub["plan"]) if sub and active else "free"
 
     if action in ("upgrade", "change_plan"):
-        if plan not in ("go", "plus", "pro", "max") or int(days) != 30:
+        if plan not in ("go", "plus", "pro") or int(days) != 30:
             await q.answer("درخواست نامعتبر است." if lang != "en" else "Invalid request.",
                            show_alert=False)
             return
@@ -6483,52 +6892,40 @@ async def _admin_apply_subscription_change(q, context, action, user_id, plan=Non
         subscription_set_plan(uid, plan, 30, preserve_expiry=True)
         new_plan = plan
 
-        # Admin assignment/upgrade must include the same Drn wallet grant as a
-        # subscription purchase. Credit once per successful admin action; do not
-        # touch the user's existing balance or deduct anything on tier changes.
-        admin_grant_tenths = subscription_grant_tenths(plan)
+        # Admin assignment changes entitlement only. The audit row is retained
+        # with a zero wallet grant; subscription quotas cover customer usage.
         grant_now = datetime.now(timezone.utc).isoformat()
         with db() as c:
-            c.execute("INSERT INTO wallets(user_id) VALUES(?) ON CONFLICT(user_id) DO NOTHING", (uid,))
-            cur = c.execute(
+            c.execute(
                 "INSERT INTO admin_subscription_grants(admin_id,user_id,plan,wallet_tenths,created_at) VALUES(?,?,?,?,?)",
-                (aid, uid, plan, int(admin_grant_tenths), grant_now)
+                (aid, uid, plan, 0, grant_now)
             )
-            if cur.rowcount == 1:
-                c.execute(
-                    "UPDATE wallets SET balance_tenths=balance_tenths+?, purchased_tenths=purchased_tenths+? WHERE user_id=?",
-                    (int(admin_grant_tenths), int(admin_grant_tenths), uid)
-                )
-                c.execute(
-                    "INSERT INTO wallet_transactions(user_id,delta_tenths,kind,description,created_at) VALUES(?,?,?,?,?)",
-                    (uid, int(admin_grant_tenths), "admin_subscription", f"اعتبار اشتراک {plan.upper()} توسط مدیریت", grant_now)
-                )
-        grant_tokens = int(admin_grant_tenths) / 10.0
+        grant_tokens = 0.0
 
         if preserved:
             expiry_text = str(sub["expires_at"])[:19].replace("T", " ")
             fa = (
                 f"🎉 پلن اشتراک شما توسط مدیریت به <b>{plan.upper()}</b> تغییر کرد.\n"
                 f"تاریخ انقضای قبلی حفظ شد: <b>{html_escape(expiry_text)}</b>\n"
-                f"{grant_tokens:,.1f} توکن Drn به کیف پول شما اضافه شد. سهمیه‌ها و امکانات پلن جدید فعال‌اند."
+                f"مصرف مدل‌ها از سهمیه روزانه پلن جدید انجام می‌شود؛ کیف پول شارژ نمی‌شود."
             )
             en = (
                 f"🎉 Your subscription tier was changed to <b>{plan.upper()}</b> "
                 f"by the administrator. Your original expiration date "
-                f"({html_escape(expiry_text)}) was preserved. {grant_tokens:,.1f} Drn tokens were added to your wallet."
+                f"({html_escape(expiry_text)}) was preserved. Usage is included in the new plan quotas; no wallet credit was issued."
             )
-            details = f"active_tier_change; expiry_preserved; wallet_grant={grant_tokens:.1f} Drn"
+            details = "active_tier_change; expiry_preserved; subscription_quota_only"
             event_action = "change_plan"
         else:
             fa = (
                 f"🎉 اشتراک شما توسط مدیریت به <b>{plan.upper()}</b> ارتقا یافت.\n"
-                f"مدت اعتبار: ۳۰ روز از امروز.\n{grant_tokens:,.1f} توکن Drn به کیف پول شما اضافه شد."
+                f"مدت اعتبار: ۳۰ روز از امروز.\nمصرف از سهمیه روزانه انجام می‌شود؛ کیف پول شارژ نمی‌شود."
             )
             en = (
                 f"🎉 Your subscription was upgraded to <b>{plan.upper()}</b> "
-                f"by the administrator for 30 days starting today. {grant_tokens:,.1f} Drn tokens were added to your wallet."
+                f"by the administrator for 30 days starting today. Usage is included in rolling usage credits; no wallet credit was issued."
             )
-            details = f"new_30_day_admin_grant; wallet_grant={grant_tokens:.1f} Drn"
+            details = "new_30_day_admin_grant; subscription_quota_only"
             event_action = "change_plan"
 
     elif action in ("revoke", "cancel"):
@@ -6594,7 +6991,7 @@ async def _admin_apply_subscription_change(q, context, action, user_id, plan=Non
 def admin_commands_help_text(lang="fa"):
     is_en = (lang == "en")
     lines = [
-        f"📖 <b>{'Admin Commands & Features Guide' if is_en else 'راهنمای کامل دستورات و قابلیت‌های مدیریت'} (v{globals().get('BOT_RELEASE_VERSION', BOT_VERSION)})</b>",
+        f"📖 <b>{'Admin Commands & Features Guide' if is_en else 'راهنمای کامل دستورات و قابلیت‌های مدیریت'} (v{BOT_VERSION})</b>",
         "",
     ]
     # Keep every command as its own readable paragraph in Telegram.
@@ -6615,31 +7012,58 @@ def admin_commands_help_text(lang="fa"):
 
 
 def _admin_stats_text(lang="fa"):
-    """Compact operational dashboard; detailed records live in their sections."""
-    en = lang == "en"
+    is_en = (lang == "en")
     now = time.time()
     with db() as c:
         total = c.execute("SELECT COUNT(*) FROM bot_users").fetchone()[0]
         day = c.execute("SELECT COUNT(*) FROM bot_users WHERE last_seen >= ?", (now - 86400,)).fetchone()[0]
         week = c.execute("SELECT COUNT(*) FROM bot_users WHERE last_seen >= ?", (now - 7 * 86400,)).fetchone()[0]
-        pending = c.execute("SELECT COUNT(*) FROM payment_requests WHERE status='review'").fetchone()[0]
-        sessions = c.execute("SELECT COUNT(*) FROM app_sessions").fetchone()[0]
+        month = c.execute("SELECT COUNT(*) FROM bot_users WHERE last_seen >= ?", (now - 30 * 86400,)).fetchone()[0]
         requests = c.execute("SELECT COUNT(*) FROM usage").fetchone()[0]
-    if en:
-        return (
-            f"🔐 <b>Drn AI Admin</b> · v{globals().get('BOT_RELEASE_VERSION', BOT_VERSION)}\n\n"
-            f"👥 Users: <b>{total:,}</b>  ·  🟢 Active 24h: <b>{day:,}</b>\n"
-            f"📅 Active 7d: <b>{week:,}</b>  ·  📨 Requests: <b>{requests:,}</b>\n"
-            f"🧾 Payments to review: <b>{pending:,}</b>  ·  🔐 App sessions: <b>{sessions:,}</b>\n\n"
-            "Choose a section below to manage the platform."
+        pending_payments = c.execute("SELECT COUNT(*) FROM payment_requests WHERE status='review'").fetchone()[0]
+        rows = c.execute("""
+            SELECT u.user_id, u.username, u.first_name, u.last_seen,
+                   COUNT(x.id) AS requests
+            FROM bot_users u
+            LEFT JOIN usage x ON x.user_id=u.user_id
+            GROUP BY u.user_id
+            ORDER BY u.last_seen DESC
+            LIMIT 15
+        """).fetchall()
+
+    def ago(ts):
+        seconds = max(0, int(now - ts))
+        if seconds < 60:
+            return "just now" if is_en else "همین الان"
+        if seconds < 3600:
+            return f"{seconds // 60}m ago" if is_en else f"{seconds // 60} دقیقه پیش"
+        if seconds < 86400:
+            return f"{seconds // 3600}h ago" if is_en else f"{seconds // 3600} ساعت پیش"
+        return f"{seconds // 86400}d ago" if is_en else f"{seconds // 86400} روز پیش"
+
+    lines = [
+        f"🔐 {'Admin Panel' if is_en else 'پنل مدیریت ربات'} (v{BOT_VERSION})",
+        "",
+        f"👥 {'Total users' if is_en else 'کل کاربران ثبت‌شده'}: {total}",
+        f"🟢 {'Active 24h' if is_en else 'فعال در ۲۴ ساعت اخیر'}: {day}",
+        f"📅 {'Active 7d' if is_en else 'فعال در ۷ روز اخیر'}: {week}",
+        f"🗓 {'Active 30d' if is_en else 'فعال در ۳۰ روز اخیر'}: {month}",
+        f"📨 {'Total requests' if is_en else 'کل درخواست‌های ثبت‌شده'}: {requests}",
+        f"💳 {'Pending payments' if is_en else 'پرداخت‌های در انتظار بررسی'}: {pending_payments}",
+        "",
+        "👤 Recent users:" if is_en else "آخرین 👤 کاربران:",
+    ]
+    for i, r in enumerate(rows, 1):
+        name = r["first_name"] or ("No name" if is_en else "بدون نام")
+        username = "@" + r["username"] if r["username"] else ("no username" if is_en else "بدون یوزرنیم")
+        lines.append(
+            f"{i}. {name} | {username}\n"
+            f"{'ID' if is_en else 'شناسه'}: {r['user_id']} | {'Req' if is_en else 'درخواست'}: {r['requests']}\n"
+            f"{'Last active' if is_en else 'آخرین فعالیت'}: {ago(r['last_seen'])}"
         )
-    return (
-        f"🔐 <b>مدیریت Drn AI</b> · نسخه {globals().get('BOT_RELEASE_VERSION', BOT_VERSION)}\n\n"
-        f"👥 کاربران: <b>{total:,}</b>  ·  🟢 فعال ۲۴ ساعت: <b>{day:,}</b>\n"
-        f"📅 فعال ۷ روز: <b>{week:,}</b>  ·  📨 درخواست‌ها: <b>{requests:,}</b>\n"
-        f"🧾 پرداخت‌های نیازمند بررسی: <b>{pending:,}</b>  ·  🔐 نشست‌های اپ: <b>{sessions:,}</b>\n\n"
-        "برای مدیریت، یکی از بخش‌های زیر را انتخاب کنید."
-    )
+    lines.extend(["", "Historical user stats require prior database records." if is_en else "آمار کاربران قدیمی فقط در صورت وجود اطلاعات قبلی در دیتابیس قابل بازیابی است."])
+    return "\n".join(lines)
+
 
 async def show_admin_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
@@ -6773,10 +7197,10 @@ def terms_text(lang="fa"):
     if lang == "en":
         return (
             "📜 <b>Drn AI Terms, Pricing & Privacy</b>\n\n"
-            "🔹 <b>Subscription & Quotas</b>\n"
-            "Go, Plus, Pro and MAX are 30-day subscriptions. Each purchase grants Drn usage tokens; paid model consumption is deducted from that balance. Free users receive 10 text messages and 1 image per day; paid subscription allowances remain governed by their plan and Drn token balance.\n\n"
+            "🔹 <b>Subscriptions & Usage Credits</b>\n"
+            "Free, Go, Plus and Pro are the four supported tiers. Go, Plus and Pro are 30-day subscriptions. Paid model usage is included in each plan's daily text, image-analysis and image-generation quotas; there is no customer wallet or per-request token debit.\n\n"
             "🔹 <b>Stored Data</b>\n"
-            "Telegram ID/username, subscription status, Drn balance/transactions and service usage statistics are stored for support and operation. "
+            "Account identity, subscription status, service usage statistics and historical financial records are retained for support, security and audit. Historical wallet transactions and paid ledgers are not deleted. "
             f"Free image prompts are retained up to {PROMPT_KEEP_DAYS} days.\n\n"
             "🔹 <b>Chat Privacy</b>\n"
             f"Recent chat history is stored for up to {PROMPT_KEEP_DAYS} days so chats survive restarts; /reset or the Reset chat button deletes it. Do not send passwords or sensitive data.\n\n"
@@ -6785,17 +7209,17 @@ def terms_text(lang="fa"):
             f"💬 <b>Support:</b> {SUPPORT_CONTACT}"
         )
     return (
-        "<b>قوانین، 📜 شفافیت مالی و حریم خصوصی Drn AI</b>\n\n"
-        "<b>اشتراک 🔹 و اعتبار مصرف</b>\n"
-        "اشتراک‌های Go، Plus، Pro و MAX سی‌روزه هستند و هنگام خرید، توکن Drn به کیف پول اضافه می‌کنند. هزینه مدل‌های پولی از این موجودی کسر می‌شود. سهمیه روزانه پیام و تصویر وجود ندارد؛ محدودیت سرویس‌دهنده و ضدسوءاستفاده برقرار است.\n\n"
+        "<b>قوانین، 📜 سهمیه مصرف و حریم خصوصی Drn AI</b>\n\n"
+        "<b>اشتراک 🔹 و سهمیه روزانه</b>\n"
+        "چهار پلن پشتیبانی‌شده FREE، GO، PLUS و PRO هستند. اشتراک‌های GO، PLUS و PRO سی‌روزه‌اند. مصرف مدل‌های پولی از اعتبار وزنی مشترک برای چت، تحلیل تصویر و تولید تصویر انجام می‌شود؛ کیف پول و کسر توکن به‌ازای هر درخواست برای مشتری فعال نیست.\n\n"
         "<b>اطلاعات 🔹 ذخیره‌شده</b>\n"
-        "شناسه و نام کاربری تلگرام، وضعیت اشتراک، موجودی و تراکنش‌های توکن Drn و آمار استفاده از سرویس‌ها برای پشتیبانی و عملکرد ربات نگهداری می‌شوند. "
+        "شناسه حساب، وضعیت اشتراک، آمار استفاده و سوابق مالی برای پشتیبانی، امنیت و حسابرسی نگهداری می‌شوند. سوابق تاریخی تراکنش‌ها و دفتر مالی حذف نمی‌شوند. "
         f"متن درخواست تصویر رایگان حداکثر {PROMPT_KEEP_DAYS} روز ذخیره می‌شود.\n\n"
         "<b>حریم 🔹 خصوصی گفت‌وگوها</b>\n"
         f"آخرین پیام‌های گفت‌وگو حداکثر {PROMPT_KEEP_DAYS} روز ذخیره می‌شوند تا با ری‌استارت از بین نروند؛ با /reset یا دکمه «پاک کردن گفت‌وگو و شروع از اول» پاک می‌شوند. از ارسال رمز عبور، کارت بانکی یا اطلاعات حساس خودداری کن.\n\n"
         "<b>شرایط 🔹 استفاده</b>\n"
         "سوءاستفاده یا فعالیت غیرقانونی منجر به مسدود شدن حساب می‌شود.\n\n"
-        f"<b>پشتیبانی 💬 و فروش:</b> {SUPPORT_CONTACT}"
+        f"<b>پشتیبانی 💬:</b> {SUPPORT_CONTACT}"
     )
 
 async def terms_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -6881,27 +7305,9 @@ async def promo_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if not update.effective_user or update.effective_user.id != ADMIN_ID:
         await update.effective_message.reply_text("دسترسی ⛔ غیرمجاز.")
         return
-    args = context.args or []
-    if len(args) < 2:
-        await update.effective_message.reply_text("استفاده: /promo CODE TOKENS [MAX_USES]")
-        return
-    code = re.sub(r"[^A-Z0-9_-]", "", args[0].upper())
-    try:
-        tokens = int(args[1])
-        max_uses = int(args[2]) if len(args) >= 3 else 100
-    except ValueError:
-        await update.effective_message.reply_text("مقادیر عددی معتبر نیست.")
-        return
-    if not code or tokens <= 0 or max_uses <= 0:
-        await update.effective_message.reply_text("کد، تعداد توکن و سقف استفاده باید معتبر و بزرگ‌تر از صفر باشند.")
-        return
-    with db() as c:
-        c.execute(
-            "INSERT INTO promo_codes(code,tokens,max_uses,used_count,active,created_at) VALUES(?,?,?,0,1,?) "
-            "ON CONFLICT(code) DO UPDATE SET tokens=excluded.tokens, max_uses=excluded.max_uses, active=1",
-            (code, tokens, max_uses, datetime.now(timezone.utc).isoformat()),
-        )
-    await update.effective_message.reply_text(f"کد ✅ تخفیف {code} ({tokens} توکن، سقف {max_uses}) فعال شد.")
+    await update.effective_message.reply_text(
+        "کدهای هدیه کیف پول غیرفعال‌اند. برای تخفیف اشتراک از سازوکار فاکتور اشتراک استفاده کنید."
+    )
 
 
 async def kaya_account_balance():
@@ -7396,8 +7802,8 @@ async def maintenance_loop(app):
         await asyncio.sleep(300)
 
 async def post_init(app):
-    # Admin-only Telegram runtime: retain billing maintenance but never deliver
-    # user-facing image jobs through Telegram.
+    # Admin-only Telegram runtime: keep billing maintenance and pricing sync,
+    # but never start user-facing job delivery workers.
     try:
         ok, detail = await sync_kaya_catalog(force=True)
         logging.getLogger("drn").info("startup KayaAI price sync: ok=%s %s", ok, detail)
@@ -7587,8 +7993,8 @@ def main():
         builder = builder.concurrent_updates(True)
     app = builder.build()
     app.add_error_handler(on_error)
-    app.add_handler(TypeHandler(Update, track_all_users), group=-1)
-    # Telegram is only the one-time app-pairing channel plus the private admin console.
+    # Telegram remains the identity bootstrap channel for the standalone app.
+    # All other public chat/media handlers stay disabled in the admin bot.
     app.add_handler(CommandHandler("app_pair", app_pair_command, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("admin", admin_panel, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler("help_admin", admin_session_required(help_admin_command), filters=filters.ChatType.PRIVATE))
