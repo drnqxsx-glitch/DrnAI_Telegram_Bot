@@ -102,8 +102,8 @@ class SharedCoreIntegration(unittest.TestCase):
 
     def test_bot_entrypoint_uses_shared_core(self):
         self.assertTrue(bot.__file__.replace("\\", "/").endswith("android_backend/shared_core.py"))
-        self.assertEqual(bot.BOT_VERSION, "4.1.40")
-        self.assertEqual(bot.BOT_RELEASE_VERSION, "4.1.43")
+        self.assertEqual(bot.BOT_VERSION, "4.2.3")
+        self.assertEqual(bot.BOT_RELEASE_VERSION, "4.1.44")
 
     def test_kaya_catalog_404_is_optional_only_for_pagination(self):
         base = "https://kayaai.ir/models"
