@@ -10,6 +10,26 @@ bot.init_lang_db()
 bot.init_admin_db()
 
 class SubscriptionTests(unittest.TestCase):
+    def test_free_text_without_provider_token_usage_still_consumes_credits(self):
+        uid = 812399
+        stamp = datetime.now(timezone.utc).isoformat()
+        try:
+            with bot.db() as c:
+                c.execute("DELETE FROM usage WHERE user_id=?", (uid,))
+                c.execute("""INSERT INTO usage
+                    (ts,user_id,provider,model,kind,prompt_tokens,completion_tokens,total_tokens,
+                     estimated_cost_usd,status,detail,actual_cost_credits,actual_cost_toman,cost_source,provider_request_id)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (stamp,uid,"free","free-model","text",0,0,0,None,"ok","",None,None,None,"free-zero-token-test"))
+            snapshot = bot.usage_credit_snapshot(uid)
+            self.assertEqual(snapshot["plan"], "free")
+            self.assertEqual(snapshot["windows"]["6h"]["requests"], 1)
+            self.assertEqual(snapshot["windows"]["6h"]["weighted_credits"], 4000)
+            self.assertEqual(snapshot["windows"]["24h"]["weighted_credits"], 4000)
+        finally:
+            with bot.db() as c:
+                c.execute("DELETE FROM usage WHERE user_id=?", (uid,))
+
     def test_exact_daily_limits(self):
         self.assertEqual(bot.subscription_limits("free"), (10, 1))
         self.assertEqual(bot.subscription_limits("plus"), (50, 5))
